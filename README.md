@@ -487,8 +487,8 @@ cp .env.example .env
 
 npm start
 # Open http://localhost:3000
-# Default credentials: admin / changeme
-# Change the password immediately in production
+# First start creates user "admin" with ADMIN_PASSWORD from .env, or — if unset —
+# a random password printed once to the console. Change it after first login.
 ```
 
 For development with auto-restart:

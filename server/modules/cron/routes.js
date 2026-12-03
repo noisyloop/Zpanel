@@ -12,13 +12,17 @@ router.get('/', requireAuth, (req, res) => {
 
 // POST /api/cron — create job
 router.post('/', requireAuth, (req, res) => {
-  const { systemUser, expression, command } = req.body;
-  if (!systemUser || !expression || !command) {
-    return res.status(400).json({ error: 'systemUser, expression, command required' });
+  const { expression, command } = req.body;
+  if (!expression || !command) {
+    return res.status(400).json({ error: 'expression, command required' });
   }
-  // Security: user may only manage their own system username, not root
-  if (systemUser === 'root') {
-    return res.status(403).json({ error: 'Cannot manage root crontab' });
+  let systemUser;
+  try {
+    // Security: the target account is resolved server-side; non-admins can
+    // only ever get their own provisioned system user.
+    systemUser = cron.resolveSystemUser(req.user, req.body.systemUser);
+  } catch (err) {
+    return res.status(403).json({ error: err.message });
   }
   try {
     const job = cron.createJob(req.user.sub, systemUser, expression, command);
@@ -75,9 +79,11 @@ router.post('/build', requireAuth, (req, res) => {
 
 // GET /api/cron/raw?user=<systemUser> — read raw crontab
 router.get('/raw', requireAuth, (req, res) => {
-  const systemUser = req.query.user;
-  if (!systemUser || systemUser === 'root') {
-    return res.status(400).json({ error: 'valid user required' });
+  let systemUser;
+  try {
+    systemUser = cron.resolveSystemUser(req.user, req.query.user);
+  } catch (err) {
+    return res.status(403).json({ error: err.message });
   }
   try {
     const raw = cron.readCrontab(systemUser);

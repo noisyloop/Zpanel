@@ -63,12 +63,12 @@ const COMMAND_WHITELIST = {
   // Phase 6 — Backups
   mysqldump:   { bin: 'mysqldump',  argPatterns: [
                    /^--host=[a-zA-Z0-9._-]+$/, /^--port=\d+$/,
-                   /^--user=[a-zA-Z0-9_-]+$/, /^--password=.*$/,
+                   /^--user=[a-zA-Z0-9_-]+$/,
                    '--no-tablespaces', '--single-transaction', '--quick', '--routines',
                    '--result-file', /^\/[a-zA-Z0-9/_.-]+$/, /^[a-zA-Z0-9_]{1,64}$/ ] },
   mysql:       { bin: 'mysql',      argPatterns: [
                    /^--host=[a-zA-Z0-9._-]+$/, /^--port=\d+$/,
-                   /^--user=[a-zA-Z0-9_-]+$/, /^--password=.*/,
+                   /^--user=[a-zA-Z0-9_-]+$/,
                    /^--database=[a-zA-Z0-9_]{1,64}$/, '-e',
                    /^[a-zA-Z0-9 _*()',";=<>!.-]+$/ ] },
 };
@@ -100,13 +100,34 @@ function validateArgs(command, args) {
  * Returns a Promise that resolves to { stdout, stderr, code }.
  * Also emits events if caller needs streaming (see runStreaming).
  */
-function run(command, args = [], context = {}) {
-  const bin = validateArgs(command, args);
+// Spawn options derived from the caller's context.
+//   context.runAs = { uid, gid, home } — drop privileges to that Linux account
+//   context.env   = { NAME: value }    — extra env vars (e.g. MYSQL_PWD), never logged
+function spawnOptions(context) {
+  const opts = { shell: false };
+  if (context.env || context.runAs) {
+    opts.env = { ...process.env, ...(context.env || {}) };
+  }
+  if (context.runAs) {
+    const { uid, gid, home } = context.runAs;
+    if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid === 0) {
+      throw new Error('runAs requires a non-root numeric uid/gid');
+    }
+    opts.uid = uid;
+    opts.gid = gid;
+    if (home) { opts.env.HOME = home; opts.cwd = home; }
+  }
+  return opts;
+}
 
-  auditLog({ command, args, user: context.user || 'system', ip: context.ip || null });
+function run(command, args = [], context = {}) {
+  const bin  = validateArgs(command, args);
+  const opts = spawnOptions(context);
+
+  auditLog({ command, args, user: context.user || 'system', ip: context.ip || null, uid: opts.uid ?? null });
 
   return new Promise((resolve, reject) => {
-    const proc = spawn(bin, args, { shell: false });
+    const proc = spawn(bin, args, opts);
     let stdout = '';
     let stderr = '';
 
@@ -130,9 +151,10 @@ function run(command, args = [], context = {}) {
  * pipe stdout/stderr to a WebSocket or SSE stream.
  */
 function runStreaming(command, args = [], context = {}) {
-  const bin = validateArgs(command, args);
+  const bin  = validateArgs(command, args);
+  const opts = spawnOptions(context);
   auditLog({ command, args, streaming: true, user: context.user || 'system', ip: context.ip || null });
-  return spawn(bin, args, { shell: false });
+  return spawn(bin, args, opts);
 }
 
 module.exports = { run, runStreaming, COMMAND_WHITELIST };

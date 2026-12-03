@@ -15,10 +15,12 @@ router.get('/me', requireAuth, async (req, res) => {
 
 // POST /api/isolation/provision — create system user for current account
 router.post('/provision', requireAuth, async (req, res) => {
-  const { quotaMb } = req.body;
+  // Only admins choose a quota; regular users get the default and cannot
+  // grant themselves more disk.
+  const quotaMb = req.user.role === 'admin' && req.body.quotaMb ? req.body.quotaMb : 2048;
   try {
     const sysUser = await isolation.createSystemUser(
-      req.user.sub, req.user.username, quotaMb || 2048, ctx(req)
+      req.user.sub, req.user.username, quotaMb, ctx(req)
     );
     audit(req, 'sysuser_create', sysUser.system_user, { quotaMb }, 'ok');
     res.status(201).json(sysUser);
@@ -27,13 +29,15 @@ router.post('/provision', requireAuth, async (req, res) => {
   }
 });
 
-// PUT /api/isolation/quota — update quota for current user
-router.put('/quota', requireAuth, async (req, res) => {
+// PUT /api/isolation/quota — admin: update quota for a user ({ userId, quotaMb };
+// userId defaults to the admin's own account)
+router.put('/quota', requireAdmin, async (req, res) => {
   const { quotaMb } = req.body;
+  const userId = req.body.userId ? parseInt(req.body.userId, 10) : req.user.sub;
   if (!quotaMb || quotaMb < 1) return res.status(400).json({ error: 'quotaMb must be > 0' });
   try {
-    const row = await isolation.setQuota(req.user.sub, quotaMb, ctx(req));
-    audit(req, 'quota_update', req.user.username, { quotaMb }, 'ok');
+    const row = await isolation.setQuota(userId, quotaMb, ctx(req));
+    audit(req, 'quota_update', String(userId), { quotaMb }, 'ok');
     res.json(row);
   } catch (err) {
     res.status(500).json({ error: err.message });

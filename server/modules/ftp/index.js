@@ -2,6 +2,7 @@ const fs    = require('fs');
 const path  = require('path');
 const bcrypt = require('bcrypt');
 const db    = require('../../db');
+const { assertWithin, assertConfigSafe } = require('../../lib/paths');
 
 const VSFTPD_USER_DIR  = process.env.VSFTPD_USER_DIR  || '/etc/vsftpd/users';
 const VSFTPD_CHROOT_BASE = process.env.VSFTPD_CHROOT_BASE || '/var/www';
@@ -17,12 +18,17 @@ function validateFtpUser(username) {
   return username.toLowerCase();
 }
 
-function safeChrootDir(dir) {
+// `root` narrows the base to the caller's own tree (VSFTPD_CHROOT_BASE/<username>).
+// The path is written into a vsftpd config file, so it must be config-safe.
+function safeChrootDir(dir, root = VSFTPD_CHROOT_BASE) {
+  if (typeof dir !== 'string') throw new Error('Invalid chroot_dir');
   const resolved = path.resolve(dir);
-  if (!resolved.startsWith(VSFTPD_CHROOT_BASE + '/') && resolved !== VSFTPD_CHROOT_BASE) {
+  try {
+    assertConfigSafe(resolved, 'chroot_dir');
+    return assertWithin(root, resolved, { allowRoot: root !== VSFTPD_CHROOT_BASE });
+  } catch {
     throw Object.assign(new Error('chroot_dir outside allowed base'), { code: 'FORBIDDEN' });
   }
-  return resolved;
 }
 
 // ── Per-user vsftpd config ────────────────────────────────────────────────────
@@ -62,9 +68,12 @@ function rebuildPasswdFile() {
 
 // ── Account CRUD ──────────────────────────────────────────────────────────────
 
-async function createAccount(userId, ftpUserRaw, plainPassword, chrootDir) {
+async function createAccount(userId, ftpUserRaw, plainPassword, chrootDir, root = VSFTPD_CHROOT_BASE) {
   const ftpUser  = validateFtpUser(ftpUserRaw);
-  const absChroot = safeChrootDir(chrootDir);
+  const absChroot = safeChrootDir(chrootDir, root);
+  if (typeof plainPassword !== 'string' || plainPassword.length < 8) {
+    throw new Error('FTP password must be at least 8 characters');
+  }
 
   if (db.prepare('SELECT id FROM ftp_accounts WHERE ftp_user = ?').get(ftpUser)) {
     throw new Error(`FTP user "${ftpUser}" already exists`);

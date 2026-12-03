@@ -33,7 +33,7 @@ router.post('/mailboxes', requireAuth, async (req, res) => {
   }
 
   // Ensure the email address belongs to this domain
-  if (!address.endsWith(`@${domain.domain}`)) {
+  if (typeof address !== 'string' || !address.toLowerCase().endsWith(`@${domain.domain.toLowerCase()}`)) {
     return res.status(400).json({ error: `Address must end with @${domain.domain}` });
   }
 
@@ -89,6 +89,11 @@ router.post('/aliases', requireAuth, (req, res) => {
   if (domain.user_id !== req.user.sub && req.user.role !== 'admin') {
     return res.status(403).json({ error: 'Forbidden' });
   }
+  // The alias SOURCE must be on the caller's own domain — otherwise a tenant
+  // could redirect mail addressed to someone else's domain.
+  if (typeof source !== 'string' || !source.toLowerCase().endsWith(`@${domain.domain.toLowerCase()}`)) {
+    return res.status(400).json({ error: `Alias source must end with @${domain.domain}` });
+  }
   try {
     const alias = email.createAlias(domain.id, source, destination);
     audit(req, 'alias_create', source, { destination }, 'ok');
@@ -143,6 +148,9 @@ router.post('/dkim', requireAuth, async (req, res) => {
 router.get('/config/:domainId', requireAuth, (req, res) => {
   const domain = domains.get(parseInt(req.params.domainId, 10));
   if (!domain) return res.status(404).json({ error: 'Domain not found' });
+  if (domain.user_id !== req.user.sub && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   const serverIp = process.env.SERVER_IP || '127.0.0.1';
   const snippet  = email.buildMainCfSnippet(`mail.${domain.domain}`);
   const dnsRecs  = email.buildEmailDnsRecords(domain.domain, serverIp, null);

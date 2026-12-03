@@ -66,10 +66,11 @@ router.post('/:id/query', requireAuth, async (req, res) => {
   if (row.user_id !== req.user.sub && req.user.role !== 'admin') {
     return res.status(403).json({ error: 'Forbidden' });
   }
-  const { query } = req.body;
+  const { query, dbPassword } = req.body;
   if (!query) return res.status(400).json({ error: 'query required' });
+  if (!dbPassword) return res.status(400).json({ error: 'dbPassword required (the password of this database\'s user)' });
   try {
-    const result = await dbs.runQuery(row.db_name, query);
+    const result = await dbs.runQuery(row.db_name, row.db_user, dbPassword, query);
     audit(req, 'db_query', row.db_name, { queryLen: query.length }, 'ok');
     res.json(result);
   } catch (err) {

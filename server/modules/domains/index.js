@@ -8,8 +8,7 @@ function defaultDocRoot(username, domain) {
 
 function create(userId, username, domain, opts = {}) {
   vhost.safeDomain(domain);
-  const docRoot = opts.docRoot || defaultDocRoot(username, domain);
-  vhost.safeDocRoot(docRoot);
+  const docRoot = vhost.safeDocRoot(opts.docRoot || defaultDocRoot(username, domain), opts.root);
 
   const row = db.prepare(
     `INSERT INTO domains (user_id, domain, doc_root, is_subdomain, parent_domain)

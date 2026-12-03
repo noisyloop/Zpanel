@@ -1,6 +1,11 @@
 const express = require('express');
 const { requireAuth, requireAdmin, audit } = require('../../auth');
 const users = require('./index');
+const auth  = require('../../auth');
+const db    = require('../../db');
+const rateLimit = require('express-rate-limit');
+
+const passwordLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, standardHeaders: true, legacyHeaders: false });
 
 const router = express.Router();
 
@@ -67,16 +72,33 @@ router.delete('/:id', requireAdmin, (req, res) => {
 });
 
 // PATCH /api/users/:id/password — admin or self: change password
-router.patch('/:id/password', requireAuth, (req, res) => {
+router.patch('/:id/password', passwordLimiter, requireAuth, (req, res) => {
   const id = parseInt(req.params.id, 10);
   if (req.user.role !== 'admin' && req.user.sub !== id) {
     return res.status(403).json({ error: 'Forbidden' });
   }
-  const { password } = req.body;
-  if (!password) return res.status(400).json({ error: 'password required' });
+  const { password, currentPassword } = req.body;
+  if (typeof password !== 'string' || !password) return res.status(400).json({ error: 'password required' });
+  // Changing your OWN password requires the current one, so a stolen
+  // session token alone cannot take over the account.
+  if (req.user.sub === id) {
+    const row = db.prepare('SELECT password FROM users WHERE id = ?').get(id);
+    if (typeof currentPassword !== 'string' || !row || !auth.verifyPassword(currentPassword, row.password)) {
+      return res.status(401).json({ error: 'Current password is incorrect' });
+    }
+  }
   try {
     users.changePassword(id, password);
+    // Log out every other session of that account
+    auth.revokeAllRefreshTokens(id);
     audit(req, 'password_changed', String(id), null, 'ok');
+    if (req.user.sub === id) {
+      // Keep the current session alive with a fresh refresh token
+      res.cookie('refresh_token', auth.issueRefreshToken(id), {
+        httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'Strict',
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+    }
     res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -90,6 +112,7 @@ router.patch('/:id/role', requireAdmin, (req, res) => {
   if (!role) return res.status(400).json({ error: 'role required' });
   try {
     const user = users.changeRole(id, role, req.user.sub);
+    auth.revokeAllRefreshTokens(id);
     audit(req, 'role_changed', user.username, { role }, 'ok');
     res.json(user);
   } catch (err) {

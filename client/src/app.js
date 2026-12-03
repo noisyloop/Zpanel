@@ -24,6 +24,13 @@ function esc(s) {
   }[c]));
 }
 
+// Encode a value as a JS string literal for use inside an inline handler
+// attribute, e.g. onclick="fn(${jsArg(name)})". JSON.stringify makes it a safe
+// JS literal; esc() makes it safe inside the double-quoted HTML attribute.
+function jsArg(s) {
+  return esc(JSON.stringify(s === null || s === undefined ? '' : String(s)));
+}
+
 async function api(method, path, body, isFormData = false) {
   const opts = {
     method,
@@ -422,15 +429,15 @@ function renderDomains(rows) {
     const type = d.is_subdomain ? '<span class="badge badge-pending">Subdomain</span>'
                                 : '<span class="badge badge-active">Domain</span>';
     tr.innerHTML = `
-      <td>${d.domain}</td>
-      <td>${type}</td>
-      <td style="font-family:monospace;font-size:12px">${d.doc_root}</td>
-      <td>${d.created_at?.slice(0,10) ?? '—'}</td>
+      <td>${esc(d.domain)}</td>
+      <td>${esc(type)}</td>
+      <td style="font-family:monospace;font-size:12px">${esc(d.doc_root)}</td>
+      <td>${esc(d.created_at?.slice(0,10) ?? '—')}</td>
       <td>
-        <button class="action-btn" onclick="showSubdomainForm(${d.id},'${d.domain}')">+ Sub</button>
+        <button class="action-btn" onclick="showSubdomainForm(${esc(d.id)},${jsArg(d.domain)})">+ Sub</button>
         <button class="action-btn" onclick="switchToDns(${d.id})">DNS</button>
         <button class="action-btn" onclick="switchToSsl(${d.id})">SSL</button>
-        <button class="action-btn danger" onclick="deleteDomain(${d.id},'${d.domain}')">Delete</button>
+        <button class="action-btn danger" onclick="deleteDomain(${esc(d.id)},${jsArg(d.domain)})">Delete</button>
       </td>`;
     tbody.appendChild(tr);
   });
@@ -568,11 +575,11 @@ function renderDnsRecords(records) {
   records.forEach(r => {
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td><span class="badge badge-active">${r.type}</span></td>
-      <td>${r.name}</td>
-      <td style="font-family:monospace;font-size:12px;max-width:220px;overflow:hidden;text-overflow:ellipsis">${r.value}</td>
-      <td>${r.ttl}</td>
-      <td>${r.priority ?? '—'}</td>
+      <td><span class="badge badge-active">${esc(r.type)}</span></td>
+      <td>${esc(r.name)}</td>
+      <td style="font-family:monospace;font-size:12px;max-width:220px;overflow:hidden;text-overflow:ellipsis">${esc(r.value)}</td>
+      <td>${esc(r.ttl)}</td>
+      <td>${esc(r.priority ?? '—')}</td>
       <td>
         <button class="action-btn danger" onclick="deleteDnsRecord(${r.id})">Delete</button>
       </td>`;
@@ -647,17 +654,17 @@ function renderSslCerts(certs) {
       ? Math.ceil((new Date(c.expires_at) - Date.now()) / 86400000)
       : null;
     const daysStr = daysLeft !== null
-      ? (daysLeft < 14 ? `<span style="color:var(--danger)">${daysLeft}d</span>` : `${daysLeft}d`)
+      ? (daysLeft < 14 ? `<span style="color:var(--danger)">${esc(daysLeft)}d</span>` : `${esc(daysLeft)}d`)
       : '—';
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td>${c.domain}</td>
-      <td><span class="badge badge-${c.status}">${c.status}</span></td>
-      <td>${c.issued_at?.slice(0,10) ?? '—'}</td>
-      <td>${c.expires_at?.slice(0,10) ?? '—'}</td>
-      <td>${daysStr}</td>
+      <td>${esc(c.domain)}</td>
+      <td><span class="badge badge-${esc(c.status)}">${esc(c.status)}</span></td>
+      <td>${esc(c.issued_at?.slice(0,10) ?? '—')}</td>
+      <td>${esc(c.expires_at?.slice(0,10) ?? '—')}</td>
+      <td>${esc(daysStr)}</td>
       <td>
-        <button class="action-btn" onclick="renewCertForDomain('${c.domain}')">Renew</button>
+        <button class="action-btn" onclick="renewCertForDomain(${jsArg(c.domain)})">Renew</button>
       </td>`;
     tbody.appendChild(tr);
   });
@@ -757,10 +764,10 @@ async function loadMailboxes() {
   data.forEach(m => {
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td>${m.address}</td>
-      <td>${m.domain}</td>
-      <td>${m.quota_mb} MB</td>
-      <td>${m.created_at?.slice(0,10) ?? '—'}</td>
+      <td>${esc(m.address)}</td>
+      <td>${esc(m.domain)}</td>
+      <td>${esc(m.quota_mb)} MB</td>
+      <td>${esc(m.created_at?.slice(0,10) ?? '—')}</td>
       <td><button class="action-btn danger" onclick="deleteMailbox(${m.id})">Delete</button></td>`;
     tbody.appendChild(tr);
   });
@@ -814,7 +821,7 @@ async function loadAliases(domainId) {
   }
   data.forEach(a => {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${a.source}</td><td>${a.destination}</td>
+    tr.innerHTML = `<td>${esc(a.source)}</td><td>${esc(a.destination)}</td>
       <td><button class="action-btn danger" onclick="deleteAlias(${a.id})">Delete</button></td>`;
     tbody.appendChild(tr);
   });
@@ -905,11 +912,11 @@ function renderDatabases(rows) {
   rows.forEach(d => {
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td>${d.db_name}</td><td>${d.db_user}</td><td>${d.db_host}</td>
-      <td>${d.created_at?.slice(0,10) ?? '—'}</td>
+      <td>${esc(d.db_name)}</td><td>${esc(d.db_user)}</td><td>${esc(d.db_host)}</td>
+      <td>${esc(d.created_at?.slice(0,10) ?? '—')}</td>
       <td>
-        <button class="action-btn" onclick="openQueryPanel(${d.id},'${d.db_name}')">Query</button>
-        <button class="action-btn danger" onclick="dropDatabase(${d.id},'${d.db_name}')">Drop</button>
+        <button class="action-btn" onclick="openQueryPanel(${esc(d.id)},${jsArg(d.db_name)})">Query</button>
+        <button class="action-btn danger" onclick="dropDatabase(${esc(d.id)},${jsArg(d.db_name)})">Drop</button>
       </td>`;
     tbody.appendChild(tr);
   });
@@ -945,29 +952,33 @@ function openQueryPanel(id, name) {
   activeDatabaseId = id;
   qs('#db-query-name').textContent = name;
   qs('#db-query-input').value = '';
+  qs('#db-query-password').value = '';
   qs('#db-query-result').innerHTML = '';
   show(qs('#db-query-panel'));
 }
 
 qs('#db-query-close-btn').addEventListener('click', () => {
   hide(qs('#db-query-panel'));
+  qs('#db-query-password').value = '';
   activeDatabaseId = null;
 });
 
 qs('#db-query-run-btn').addEventListener('click', async () => {
-  const query = qs('#db-query-input').value.trim();
+  const query      = qs('#db-query-input').value.trim();
+  const dbPassword = qs('#db-query-password').value;
   if (!query || !activeDatabaseId) return;
-  const res  = await api('POST', `/api/databases/${activeDatabaseId}/query`, { query });
+  if (!dbPassword) { qs('#db-query-result').innerHTML = '<p class="error">Enter the database user\'s password</p>'; return; }
+  const res  = await api('POST', `/api/databases/${activeDatabaseId}/query`, { query, dbPassword });
   const data = await res.json();
   const result = qs('#db-query-result');
-  if (!res.ok) { result.innerHTML = `<p class="error">${data.error}</p>`; return; }
+  if (!res.ok) { result.innerHTML = `<p class="error">${esc(data.error)}</p>`; return; }
   if (!data.columns?.length) { result.innerHTML = '<p style="color:var(--muted)">No results.</p>'; return; }
-  const hdrs  = data.columns.map(c => `<th>${c}</th>`).join('');
+  const hdrs  = data.columns.map(c => `<th>${esc(c)}</th>`).join('');
   const body  = data.rows.map(row =>
-    `<tr>${data.columns.map(c => `<td>${row[c] ?? 'NULL'}</td>`).join('')}</tr>`
+    `<tr>${data.columns.map(c => `<td>${esc(row[c] ?? 'NULL')}</td>`).join('')}</tr>`
   ).join('');
   result.innerHTML = `<table class="query-table"><thead><tr>${hdrs}</tr></thead><tbody>${body}</tbody></table>
-    <p style="color:var(--muted);font-size:12px;margin-top:6px">${data.rows.length} row(s) returned</p>`;
+    <p style="color:var(--muted);font-size:12px;margin-top:6px">${esc(data.rows.length)} row(s) returned</p>`;
 });
 
 // ── FTP ───────────────────────────────────────────────────────────────────────
@@ -986,10 +997,10 @@ async function loadFtpPanel() {
   data.forEach(a => {
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td>${a.ftp_user}</td>
-      <td style="font-family:monospace;font-size:12px">${a.chroot_dir}</td>
-      <td>${a.created_at?.slice(0,10) ?? '—'}</td>
-      <td><button class="action-btn danger" onclick="deleteFtp(${a.id},'${a.ftp_user}')">Delete</button></td>`;
+      <td>${esc(a.ftp_user)}</td>
+      <td style="font-family:monospace;font-size:12px">${esc(a.chroot_dir)}</td>
+      <td>${esc(a.created_at?.slice(0,10) ?? '—')}</td>
+      <td><button class="action-btn danger" onclick="deleteFtp(${esc(a.id)},${jsArg(a.ftp_user)})">Delete</button></td>`;
     tbody.appendChild(tr);
   });
 }
@@ -1045,9 +1056,9 @@ async function loadCronPanel() {
   data.forEach(j => {
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td style="font-family:monospace">${j.expression}</td>
-      <td style="font-family:monospace;font-size:12px">${j.command}</td>
-      <td>${j.system_user}</td>
+      <td style="font-family:monospace">${esc(j.expression)}</td>
+      <td style="font-family:monospace;font-size:12px">${esc(j.command)}</td>
+      <td>${esc(j.system_user)}</td>
       <td><button class="action-btn danger" onclick="deleteCronJob(${j.id})">Delete</button></td>`;
     tbody.appendChild(tr);
   });
@@ -1072,12 +1083,12 @@ function updateCronPreview() {
 });
 
 qs('#cron-submit-btn').addEventListener('click', async () => {
-  const systemUser = qs('#cron-sysuser').value.trim();
+  const systemUser = qs('#cron-sysuser').value.trim() || undefined;
   const expression = qs('#cron-expr-preview').textContent.trim();
   const command    = qs('#cron-cmd').value.trim();
   qs('#cron-form-error').textContent = '';
-  if (!systemUser || !command) {
-    qs('#cron-form-error').textContent = 'System user and command required'; return;
+  if (!command) {
+    qs('#cron-form-error').textContent = 'Command required'; return;
   }
   const res  = await api('POST', '/api/cron', { systemUser, expression, command });
   const data = await res.json();
@@ -1134,12 +1145,12 @@ async function loadInstalledApps() {
     const statusClass = a.status === 'active' ? 'badge-active' : a.status === 'failed' ? 'badge-failed' : 'badge-pending';
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td><span class="badge badge-active">${a.app_type}</span></td>
-      <td style="font-family:monospace;font-size:12px">${a.install_dir}</td>
-      <td>${a.db_name || '—'}</td>
-      <td>${a.pm2_name || '—'}</td>
-      <td><span class="badge ${statusClass}">${a.status}</span></td>
-      <td><button class="action-btn danger" onclick="uninstallApp(${a.id},'${a.app_type}')">Uninstall</button></td>`;
+      <td><span class="badge badge-active">${esc(a.app_type)}</span></td>
+      <td style="font-family:monospace;font-size:12px">${esc(a.install_dir)}</td>
+      <td>${esc(a.db_name || '—')}</td>
+      <td>${esc(a.pm2_name || '—')}</td>
+      <td><span class="badge ${esc(statusClass)}">${esc(a.status)}</span></td>
+      <td><button class="action-btn danger" onclick="uninstallApp(${esc(a.id)},${jsArg(a.app_type)})">Uninstall</button></td>`;
     tbody.appendChild(tr);
   });
 }
@@ -1258,17 +1269,17 @@ function renderProcesses(procs) {
                    : p.status === 'errored' ? 'dot-errored' : 'dot-unknown';
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td>${p.id}</td>
-      <td>${p.name}</td>
-      <td><span class="proc-status"><span class="proc-dot ${dotClass}"></span>${p.status}</span></td>
-      <td>${p.cpu}%</td>
-      <td>${p.memMb} MB</td>
-      <td>${p.restarts}</td>
+      <td>${esc(p.id)}</td>
+      <td>${esc(p.name)}</td>
+      <td><span class="proc-status"><span class="proc-dot ${esc(dotClass)}"></span>${esc(p.status)}</span></td>
+      <td>${esc(p.cpu)}%</td>
+      <td>${esc(p.memMb)} MB</td>
+      <td>${esc(p.restarts)}</td>
       <td>
-        <button class="action-btn" onclick="procAction('restart','${p.name}')">Restart</button>
-        <button class="action-btn" onclick="procAction('stop','${p.name}')">Stop</button>
-        <button class="action-btn" onclick="openProcLogs('${p.name}')">Logs</button>
-        <button class="action-btn danger" onclick="procAction('delete','${p.name}')">Delete</button>
+        <button class="action-btn" onclick="procAction('restart',${jsArg(p.name)})">Restart</button>
+        <button class="action-btn" onclick="procAction('stop',${jsArg(p.name)})">Stop</button>
+        <button class="action-btn" onclick="openProcLogs(${jsArg(p.name)})">Logs</button>
+        <button class="action-btn danger" onclick="procAction('delete',${jsArg(p.name)})">Delete</button>
       </td>`;
     tbody.appendChild(tr);
   });
@@ -1334,13 +1345,13 @@ function renderDeployHooks(hooks) {
   hooks.forEach(h => {
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td>${h.name}</td>
-      <td style="font-family:monospace;font-size:12px">${h.deploy_dir}</td>
-      <td>${h.branch}</td>
-      <td style="font-family:monospace;font-size:12px">${h.build_cmd || '—'}</td>
-      <td>${h.pm2_name || '—'}</td>
+      <td>${esc(h.name)}</td>
+      <td style="font-family:monospace;font-size:12px">${esc(h.deploy_dir)}</td>
+      <td>${esc(h.branch)}</td>
+      <td style="font-family:monospace;font-size:12px">${esc(h.build_cmd || '—')}</td>
+      <td>${esc(h.pm2_name || '—')}</td>
       <td>
-        <button class="action-btn" onclick="showDeployHistory(${h.id},'${h.name}')">History</button>
+        <button class="action-btn" onclick="showDeployHistory(${esc(h.id)},${jsArg(h.name)})">History</button>
         <button class="action-btn danger" onclick="deleteDeployHook(${h.id})">Delete</button>
       </td>`;
     tbody.appendChild(tr);
@@ -1395,11 +1406,11 @@ async function showDeployHistory(hookId, name) {
     const statusClass = d.status === 'success' ? 'badge-active' : d.status === 'failed' ? 'badge-failed' : 'badge-pending';
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td><span class="badge ${statusClass}">${d.status}</span></td>
-      <td style="font-family:monospace">${d.commit_sha?.slice(0,8) || '—'}</td>
-      <td>${d.commit_msg?.slice(0,60) || '—'}</td>
-      <td>${d.started_at?.slice(0,16) || '—'}</td>
-      <td><details><summary style="cursor:pointer;color:var(--muted)">view</summary><pre style="font-size:11px;white-space:pre-wrap">${d.output || ''}</pre></details></td>`;
+      <td><span class="badge ${esc(statusClass)}">${esc(d.status)}</span></td>
+      <td style="font-family:monospace">${esc(d.commit_sha?.slice(0,8) || '—')}</td>
+      <td>${esc(d.commit_msg?.slice(0,60) || '—')}</td>
+      <td>${esc(d.started_at?.slice(0,16) || '—')}</td>
+      <td><details><summary style="cursor:pointer;color:var(--muted)">view</summary><pre style="font-size:11px;white-space:pre-wrap">${esc(d.output || '')}</pre></details></td>`;
     tbody.appendChild(tr);
   });
 }
@@ -1433,15 +1444,8 @@ qs('#profile-pw-btn').addEventListener('click', async () => {
   if (next !== confirm)           { qs('#profile-pw-error').textContent = 'Passwords do not match'; return; }
   if (next.length < 8)            { qs('#profile-pw-error').textContent = 'Password must be at least 8 characters'; return; }
 
-  // Verify current password by attempting a login with it
-  const verRes = await fetch('/api/auth/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: currentUser.username, password: curr }),
-  });
-  if (!verRes.ok) { qs('#profile-pw-error').textContent = 'Current password is incorrect'; return; }
-
-  const res  = await api('PATCH', `/api/users/${currentUser.id}/password`, { password: next });
+  // The server verifies the current password itself
+  const res  = await api('PATCH', `/api/users/${currentUser.id}/password`, { password: next, currentPassword: curr });
   const data = await res.json();
   if (!res.ok) { qs('#profile-pw-error').textContent = data.error; return; }
 
@@ -1465,9 +1469,9 @@ async function loadApiKeys() {
   data.forEach(k => {
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td>${k.name}</td>
-      <td style="font-family:monospace">${k.prefix}…</td>
-      <td>${k.last_used?.slice(0, 16) || 'Never'}</td>
+      <td>${esc(k.name)}</td>
+      <td style="font-family:monospace">${esc(k.prefix)}…</td>
+      <td>${esc(k.last_used?.slice(0, 16) || 'Never')}</td>
       <td><button class="action-btn danger" onclick="revokeApiKey(${k.id})">Revoke</button></td>`;
     tbody.appendChild(tr);
   });
@@ -1714,7 +1718,7 @@ qs('#totp-confirm-btn').addEventListener('click', async () => {
 
   // Show backup codes once
   const codesEl = qs('#totp-backup-codes');
-  codesEl.innerHTML = data.backup_codes.map(c => `<div>${c}</div>`).join('');
+  codesEl.innerHTML = data.backup_codes.map(c => `<div>${esc(c)}</div>`).join('');
   hide(qs('#totp-setup-view'));
   show(qs('#totp-backup-view'));
 });
@@ -1759,7 +1763,7 @@ qs('#totp-action-submit-btn').addEventListener('click', async () => {
     const data = await res.json();
     if (!res.ok) { qs('#totp-enabled-error').textContent = data.error; return; }
     const codesEl = qs('#totp-backup-codes');
-    codesEl.innerHTML = data.backup_codes.map(c => `<div>${c}</div>`).join('');
+    codesEl.innerHTML = data.backup_codes.map(c => `<div>${esc(c)}</div>`).join('');
     hide(qs('#totp-enabled-view'));
     hide(qs('#totp-action-confirm'));
     show(qs('#totp-backup-view'));
@@ -1819,7 +1823,7 @@ async function fetchBackupList() {
     tr.innerHTML = `
       <td><span class="badge ${b.type === 'files' ? 'badge-pending' : 'badge-active'}">${esc(b.type)}</span></td>
       <td>${esc(b.label)}</td>
-      <td>${sizeMb}</td>
+      <td>${esc(sizeMb)}</td>
       <td><span class="badge ${statusClass}">${esc(b.status)}</span></td>
       <td>${esc(b.created_at?.slice(0, 16)) || '—'}</td>
       <td>

@@ -14,9 +14,8 @@ describe('safeInstallDir', () => {
     expect(result).toBe(path.join(tmpBase, 'example.com'));
   });
 
-  test('accepts VHOST_ROOT itself', () => {
-    const result = safeInstallDir(tmpBase);
-    expect(result).toBe(tmpBase);
+  test('rejects VHOST_ROOT itself (uninstall would delete every site)', () => {
+    expect(() => safeInstallDir(tmpBase)).toThrow('outside allowed base');
   });
 
   test('rejects path traversal outside VHOST_ROOT', () => {

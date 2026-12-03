@@ -5,7 +5,7 @@ const path       = require('path');
 const helmet     = require('helmet');
 const cookieParser = require('cookie-parser');
 const WebSocket  = require('ws');
-const { verifyAccessToken } = require('./auth');
+const { userFromAccessToken } = require('./auth');
 const { getSnapshot }       = require('./modules/stats');
 
 // ── Express setup ─────────────────────────────────────────────────────────────
@@ -32,6 +32,11 @@ app.use(helmet({
   },
   crossOriginEmbedderPolicy: false, // would block the QR data: img otherwise
 }));
+
+// Deploy webhooks need the exact raw bytes for HMAC verification, so capture
+// them before the JSON parser consumes the stream (json() skips bodies that
+// have already been read).
+app.use('/api/deploy/webhook', express.raw({ type: '*/*', limit: '1mb' }));
 
 // Body parsers with explicit, conservative limits. Multer handles uploads
 // separately, so 1 MB is plenty for JSON / form bodies.
@@ -72,6 +77,20 @@ app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, '../client/index.html'));
 });
 
+// Last-resort error handler: never leak stack traces to clients.
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  const status = err.status || err.statusCode || 500;
+  if (status >= 500) console.error('[zpanel] request error:', err);
+  if (!res.headersSent) res.status(status).json({ error: status >= 500 ? 'Internal error' : err.message });
+});
+
+// Safety net: an async route that throws must not take the whole panel down
+// (Express 4 does not catch rejected promises from handlers).
+process.on('unhandledRejection', err => {
+  console.error('[zpanel] unhandled rejection:', err);
+});
+
 // ── HTTP + WebSocket server ───────────────────────────────────────────────────
 
 const server  = http.createServer(app);
@@ -83,7 +102,7 @@ wss.on('connection', (ws, req) => {
   const url    = new URL(req.url, 'http://localhost');
   const token  = url.searchParams.get('token');
   try {
-    verifyAccessToken(token);
+    userFromAccessToken(token);
   } catch {
     ws.close(4001, 'Unauthorized');
     return;
@@ -109,10 +128,13 @@ wssLogs.on('connection', (ws, req) => {
   const token = url.searchParams.get('token');
   const name  = url.searchParams.get('name');
 
-  try { verifyAccessToken(token); } catch {
+  let user;
+  try { user = userFromAccessToken(token); } catch {
     ws.close(4001, 'Unauthorized'); return;
   }
   if (!name) { ws.close(4002, 'name required'); return; }
+  // Only the process owner (or an admin) may tail its logs
+  if (!pm2Procs.canControl(user, name)) { ws.close(4003, 'Forbidden'); return; }
 
   let proc;
   try {
@@ -141,11 +163,14 @@ wssLogs.on('connection', (ws, req) => {
   const auth = require('./auth');
   const count = db.prepare('SELECT COUNT(*) as n FROM users').get().n;
   if (count === 0) {
-    const defaultPassword = process.env.ADMIN_PASSWORD || 'changeme';
-    auth.createUser('admin', defaultPassword, 'admin');
+    // No more well-known default: use ADMIN_PASSWORD, or generate a random one
+    // and print it exactly once.
+    const generated = !process.env.ADMIN_PASSWORD;
+    const password  = process.env.ADMIN_PASSWORD || require('crypto').randomBytes(12).toString('base64url');
+    auth.createUser('admin', password, 'admin');
     console.log('[zpanel] Default admin created. Username: admin');
-    if (!process.env.ADMIN_PASSWORD) {
-      console.warn('[zpanel] WARNING: Set ADMIN_PASSWORD in .env — default password "changeme" is insecure');
+    if (generated) {
+      console.warn(`[zpanel] Generated admin password (shown once, change it after login): ${password}`);
     }
   }
 })();

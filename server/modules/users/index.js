@@ -85,7 +85,14 @@ function deleteUser(id, requesterId) {
   if (id === requesterId) throw new Error('Cannot delete your own account');
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   if (!user) throw new Error('User not found');
-  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  // audit_log.user_id has no ON DELETE action, so any user who ever logged in
+  // could not be deleted (FOREIGN KEY constraint failed) — i.e. accounts could
+  // never be revoked. Keep the audit trail (it also stores the username) but
+  // detach it, then delete; refresh tokens / API keys cascade.
+  db.transaction(() => {
+    db.prepare('UPDATE audit_log SET user_id = NULL WHERE user_id = ?').run(id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  })();
   return user;
 }
 

@@ -13,6 +13,10 @@ const JWT_REFRESH_EXPIRES_IN = process.env.JWT_REFRESH_EXPIRES_IN || '7d';
 if (!JWT_SECRET || !JWT_REFRESH_SECRET) {
   throw new Error('JWT_SECRET and JWT_REFRESH_SECRET must be set in environment');
 }
+if (process.env.NODE_ENV === 'production' &&
+    [JWT_SECRET, JWT_REFRESH_SECRET].some(s => s.length < 32 || s.startsWith('change-this'))) {
+  throw new Error('JWT secrets must be long random values in production (not the .env.example placeholders)');
+}
 
 // ── User management ──────────────────────────────────────────────────────────
 
@@ -65,7 +69,19 @@ function revokeAllRefreshTokens(userId) {
 }
 
 function verifyAccessToken(token) {
-  return jwt.verify(token, JWT_SECRET);
+  return jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+}
+
+/**
+ * Verify an access token AND re-load the user, so a deleted account stops
+ * working immediately and a demoted admin loses admin rights immediately
+ * (the role inside the token is never trusted on its own).
+ */
+function userFromAccessToken(token) {
+  const claims = verifyAccessToken(token);
+  const user = db.prepare('SELECT id, username, role FROM users WHERE id = ?').get(claims.sub);
+  if (!user) throw new Error('User no longer exists');
+  return { ...claims, sub: user.id, username: user.username, role: user.role };
 }
 
 // ── Middleware ────────────────────────────────────────────────────────────────
@@ -88,7 +104,7 @@ function requireAuth(req, res, next) {
 
   // JWT path
   try {
-    req.user = verifyAccessToken(token);
+    req.user = userFromAccessToken(token);
     next();
   } catch {
     return res.status(401).json({ error: 'Invalid or expired token' });
@@ -118,6 +134,6 @@ function audit(req, action, target, args, result) {
 module.exports = {
   createUser, findUser, verifyPassword,
   issueAccessToken, issueRefreshToken, consumeRefreshToken,
-  revokeAllRefreshTokens, verifyAccessToken,
+  revokeAllRefreshTokens, verifyAccessToken, userFromAccessToken,
   requireAuth, requireAdmin, audit,
 };

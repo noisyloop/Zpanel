@@ -18,7 +18,7 @@ const totp = require('./totp');
 // POST /api/auth/login
 router.post('/login', loginLimiter, (req, res) => {
   const { username, password } = req.body;
-  if (!username || !password) {
+  if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) {
     return res.status(400).json({ error: 'username and password required' });
   }
 
@@ -72,7 +72,7 @@ router.post('/totp/validate', loginLimiter, (req, res) => {
   if (backup_code) {
     valid = totp.consumeBackupCode(user.id, backup_code);
   } else if (code) {
-    valid = totp.verifyCode(user.totp_secret, String(code));
+    valid = totp.verifyUserCode(user, String(code));
   }
 
   if (!valid) {
@@ -108,7 +108,7 @@ router.post('/totp/setup', auth.requireAuth, async (req, res) => {
 });
 
 // POST /api/auth/totp/confirm — verify a code against the pending secret, then enable
-router.post('/totp/confirm', auth.requireAuth, (req, res) => {
+router.post('/totp/confirm', loginLimiter, auth.requireAuth, (req, res) => {
   const { code } = req.body;
   if (!code) return res.status(400).json({ error: 'code required' });
 
@@ -116,7 +116,7 @@ router.post('/totp/confirm', auth.requireAuth, (req, res) => {
   if (!user.totp_secret) return res.status(400).json({ error: 'Run /setup first' });
   if (user.totp_enabled) return res.status(400).json({ error: '2FA already enabled' });
 
-  if (!totp.verifyCode(user.totp_secret, String(code))) {
+  if (!totp.verifyUserCode(user, String(code))) {
     return res.status(401).json({ error: 'Invalid code — check your authenticator app' });
   }
 
@@ -128,18 +128,18 @@ router.post('/totp/confirm', auth.requireAuth, (req, res) => {
 });
 
 // DELETE /api/auth/totp — disable 2FA (requires current TOTP code or backup)
-router.delete('/totp', auth.requireAuth, (req, res) => {
+router.delete('/totp', loginLimiter, auth.requireAuth, (req, res) => {
   const { code, backup_code } = req.body;
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.sub);
   if (!user.totp_enabled) return res.status(400).json({ error: '2FA is not enabled' });
 
   let valid = false;
   if (backup_code) valid = totp.consumeBackupCode(user.id, backup_code);
-  else if (code)   valid = totp.verifyCode(user.totp_secret, String(code));
+  else if (code)   valid = totp.verifyUserCode(user, String(code));
 
   if (!valid) return res.status(401).json({ error: 'Invalid code' });
 
-  db.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL WHERE id = ?').run(user.id);
+  db.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_last_counter = NULL WHERE id = ?').run(user.id);
   db.prepare('DELETE FROM totp_backup_codes WHERE user_id = ?').run(user.id);
 
   auth.audit(req, 'totp_disabled', req.user.username, null, 'ok');
@@ -147,11 +147,11 @@ router.delete('/totp', auth.requireAuth, (req, res) => {
 });
 
 // POST /api/auth/totp/backup — regenerate backup codes (requires TOTP code)
-router.post('/totp/backup', auth.requireAuth, (req, res) => {
+router.post('/totp/backup', loginLimiter, auth.requireAuth, (req, res) => {
   const { code } = req.body;
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.sub);
   if (!user.totp_enabled) return res.status(400).json({ error: '2FA not enabled' });
-  if (!totp.verifyCode(user.totp_secret, String(code))) {
+  if (!totp.verifyUserCode(user, String(code))) {
     return res.status(401).json({ error: 'Invalid code' });
   }
   const backupCodes = totp.generateBackupCodes(user.id);
@@ -216,7 +216,7 @@ router.get('/keys', auth.requireAuth, (req, res) => {
 // POST /api/auth/keys — generate a new API key; plaintext returned once
 router.post('/keys', auth.requireAuth, (req, res) => {
   const { name } = req.body;
-  if (!name?.trim()) return res.status(400).json({ error: 'name required' });
+  if (typeof name !== 'string' || !name.trim() || name.length > 100) return res.status(400).json({ error: 'name required (max 100 chars)' });
   const key = apiKeys.generateKey(req.user.sub, name.trim());
   auth.audit(req, 'api_key_created', name, null, 'ok');
   res.status(201).json(key); // includes key.plaintext — show once only

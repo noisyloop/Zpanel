@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const shell  = require('../../shell');
 const db     = require('../../db');
 const dbs    = require('../databases');
+const { assertWithin, assertConfigSafe, stripSymlinks } = require('../../lib/paths');
 
 // Latest WordPress download URL (stable)
 const WP_URL = 'https://wordpress.org/latest.tar.gz';
@@ -12,12 +13,31 @@ const WP_URL = 'https://wordpress.org/latest.tar.gz';
 
 const INSTALL_BASE = process.env.VHOST_ROOT || '/var/www';
 
-function safeInstallDir(dir) {
+// `root` narrows the base to the caller's tree (INSTALL_BASE/<username>).
+// The install dir may never be the base itself: uninstall deletes it.
+function safeInstallDir(dir, root = INSTALL_BASE) {
+  if (typeof dir !== 'string') throw new Error('Invalid install_dir');
   const resolved = path.resolve(dir);
-  if (!resolved.startsWith(INSTALL_BASE + '/') && resolved !== INSTALL_BASE) {
+  try {
+    assertConfigSafe(resolved, 'install_dir');
+    return assertWithin(root, resolved, { allowRoot: false });
+  } catch {
     throw Object.assign(new Error('install_dir outside allowed base'), { code: 'FORBIDDEN' });
   }
-  return resolved;
+}
+
+// Escape a value for a single-quoted PHP string literal.
+function phpString(v) {
+  return String(v).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function validateSiteUrl(siteUrl) {
+  let u;
+  try { u = new URL(siteUrl); } catch { throw new Error('siteUrl must be a valid http(s) URL'); }
+  if (!['http:', 'https:'].includes(u.protocol) || !/^[a-zA-Z0-9:/._~%-]+$/.test(siteUrl)) {
+    throw new Error('siteUrl must be a valid http(s) URL');
+  }
+  return siteUrl.replace(/\/+$/, '');
 }
 
 // ── Progress emitter helper ───────────────────────────────────────────────────
@@ -27,8 +47,9 @@ function log(onLog, msg) { if (onLog) onLog(msg); }
 
 // ── WordPress installer ───────────────────────────────────────────────────────
 
-async function installWordPress({ userId, domainId, installDir, dbName, dbUser, dbPassword, siteUrl, adminEmail }, context = {}, onLog) {
-  const absDir = safeInstallDir(installDir);
+async function installWordPress({ userId, domainId, installDir, dbName, dbUser, dbPassword, siteUrl, adminEmail, root }, context = {}, onLog) {
+  const absDir = safeInstallDir(installDir, root);
+  siteUrl = validateSiteUrl(siteUrl);
   fs.mkdirSync(absDir, { recursive: true });
 
   log(onLog, 'Creating database…');
@@ -43,6 +64,7 @@ async function installWordPress({ userId, domainId, installDir, dbName, dbUser, 
   const ex = await shell.run('tar', ['-xzf', archive, '--strip-components=1', '-C', absDir], context);
   if (ex.code !== 0) throw new Error(`Extraction failed: ${ex.stderr}`);
   try { fs.unlinkSync(archive); } catch { /* temp file */ }
+  stripSymlinks(absDir);
 
   log(onLog, 'Writing wp-config.php…');
   writeWpConfig(absDir, dbName, dbUser, dbPassword, siteUrl);
@@ -64,9 +86,9 @@ function writeWpConfig(dir, dbName, dbUser, dbPass, siteUrl) {
   // Generate unique keys/salts
   const salt = () => crypto.randomBytes(32).toString('base64').slice(0, 64);
   const content = `<?php
-define('DB_NAME',     '${dbName}');
-define('DB_USER',     '${dbUser}');
-define('DB_PASSWORD', '${dbPass}');
+define('DB_NAME',     '${phpString(dbName)}');
+define('DB_USER',     '${phpString(dbUser)}');
+define('DB_PASSWORD', '${phpString(dbPass)}');
 define('DB_HOST',     'localhost');
 define('DB_CHARSET',  'utf8mb4');
 define('DB_COLLATE',  '');
@@ -82,8 +104,8 @@ define('NONCE_SALT',       '${salt()}');
 
 $table_prefix = 'wp_';
 define('WP_DEBUG', false);
-define('WP_SITEURL', '${siteUrl}');
-define('WP_HOME',    '${siteUrl}');
+define('WP_SITEURL', '${phpString(siteUrl)}');
+define('WP_HOME',    '${phpString(siteUrl)}');
 
 if (!defined('ABSPATH')) define('ABSPATH', __DIR__ . '/');
 require_once ABSPATH . 'wp-settings.php';
@@ -93,8 +115,15 @@ require_once ABSPATH . 'wp-settings.php';
 
 // ── Ghost installer ───────────────────────────────────────────────────────────
 
-async function installGhost({ userId, domainId, installDir, siteUrl, pm2Name }, context = {}, onLog) {
-  const absDir = safeInstallDir(installDir);
+async function installGhost({ userId, domainId, installDir, siteUrl, pm2Name, root }, context = {}, onLog) {
+  const absDir = safeInstallDir(installDir, root);
+  siteUrl = validateSiteUrl(siteUrl);
+  if (pm2Name !== undefined && pm2Name !== null && pm2Name !== '' && !/^[a-zA-Z0-9_.-]{1,64}$/.test(pm2Name)) {
+    throw new Error('Invalid pm2Name');
+  }
+  if (pm2Name && db.prepare("SELECT id FROM installed_apps WHERE pm2_name = ? AND status != 'removed'").get(pm2Name)) {
+    throw new Error(`PM2 name "${pm2Name}" is already in use`);
+  }
   fs.mkdirSync(absDir, { recursive: true });
 
   log(onLog, 'Installing Ghost via npm…');
@@ -139,14 +168,26 @@ function writeGhostConfig(dir, siteUrl) {
 
 // ── Static site installer ─────────────────────────────────────────────────────
 
-async function installStatic({ userId, domainId, installDir, archivePath }, context = {}, onLog) {
-  const absDir  = safeInstallDir(installDir);
-  const absZip  = path.resolve(archivePath);
+// archiveRoot: the directory the caller may read archives from (their file-manager root).
+async function installStatic({ userId, domainId, installDir, archivePath, root, archiveRoot }, context = {}, onLog) {
+  const absDir  = safeInstallDir(installDir, root);
+  if (typeof archivePath !== 'string') throw new Error('Invalid archivePath');
+  let absZip;
+  try {
+    absZip = assertWithin(archiveRoot || root || INSTALL_BASE, path.resolve(archivePath), { allowRoot: false });
+    assertConfigSafe(absZip, 'archivePath');
+  } catch {
+    throw Object.assign(new Error('archivePath outside your files'), { code: 'FORBIDDEN' });
+  }
+  if (!fs.statSync(absZip).isFile()) throw new Error('archivePath is not a file');
   fs.mkdirSync(absDir, { recursive: true });
 
   log(onLog, 'Extracting archive…');
   const ex = await shell.run('unzip', ['-q', '-o', absZip, '-d', absDir], context);
   if (ex.code !== 0) throw new Error(`Unzip failed: ${ex.stderr}`);
+  // Archives may contain symlinks pointing anywhere on the host — drop them.
+  const dropped = stripSymlinks(absDir);
+  if (dropped) log(onLog, `Removed ${dropped} symlink(s) from the archive.`);
 
   log(onLog, 'Setting permissions…');
   await shell.run('chmod', ['-R', '755', absDir], context);
@@ -186,8 +227,9 @@ async function uninstall(id, context = {}, onLog) {
     } catch (err) { log(onLog, `DB drop warning: ${err.message}`); }
   }
 
-  // Remove files
+  // Remove files — re-check the stored path so a bad row can never wipe the base
   try {
+    safeInstallDir(app.install_dir);
     fs.rmSync(app.install_dir, { recursive: true, force: true });
     log(onLog, 'Files removed.');
   } catch (err) { log(onLog, `File removal warning: ${err.message}`); }
@@ -207,5 +249,5 @@ function listAllApps() {
 
 module.exports = {
   installWordPress, installGhost, installStatic, uninstall,
-  listApps, listAllApps, safeInstallDir,
+  listApps, listAllApps, safeInstallDir, phpString, validateSiteUrl,
 };

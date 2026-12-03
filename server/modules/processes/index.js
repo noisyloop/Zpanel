@@ -62,4 +62,22 @@ function tailLogs(nameOrId, lines = 50, context = {}) {
   return shell.runStreaming('pm2', ['logs', safeName(nameOrId), '--lines', String(lines)], context);
 }
 
-module.exports = { list, start, stop, restart, remove, save, tailLogs, safeName };
+// ── Ownership ─────────────────────────────────────────────────────────────────
+// PM2 runs one shared daemon, so ownership is tracked in the panel DB: a
+// process belongs to the user whose installed app registered its name.
+// Admins may act on every process.
+
+function ownedNames(userId) {
+  const db = require('../../db');
+  return new Set(
+    db.prepare("SELECT pm2_name FROM installed_apps WHERE user_id = ? AND pm2_name IS NOT NULL AND status != 'removed'")
+      .all(userId).map(r => r.pm2_name)
+  );
+}
+
+function canControl(user, name) {
+  if (user.role === 'admin') return true;
+  return ownedNames(user.sub).has(String(name));
+}
+
+module.exports = { list, start, stop, restart, remove, save, tailLogs, safeName, ownedNames, canControl };

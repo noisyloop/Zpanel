@@ -57,7 +57,7 @@ describe('addRecord / listRecords / deleteRecord', () => {
 
   test('deletes a record', () => {
     const r = dns.addRecord(testDomainId, 'TXT', '@', 'v=spf1 include:mx ~all', 3600);
-    dns.deleteRecord(r.id);
+    dns.deleteRecord(testDomainId, r.id);
     const list = dns.listRecords(testDomainId);
     expect(list.some(x => x.id === r.id)).toBe(false);
   });
