@@ -77,9 +77,31 @@ function generateSecret() {
  * Accepts a ±1 step window (30 s each side) to tolerate clock skew.
  */
 function verifyCode(secret, code) {
-  const T   = currentCounter();
-  const str = String(code).padStart(6, '0');
-  return [T - 1, T, T + 1].some(t => hotp(secret, t) === str);
+  return matchCounter(secret, code) !== null;
+}
+
+// Returns the time-step the code matched, or null.
+function matchCounter(secret, code) {
+  if (!secret || !/^\d{6}$/.test(String(code))) return null;
+  const T = currentCounter();
+  for (const t of [T - 1, T, T + 1]) {
+    const expected = Buffer.from(hotp(secret, t));
+    if (crypto.timingSafeEqual(expected, Buffer.from(String(code)))) return t;
+  }
+  return null;
+}
+
+/**
+ * Verify a code for a stored user and mark its time-step as used, so the same
+ * code (or an older one) cannot be replayed. Returns true/false.
+ */
+function verifyUserCode(user, code) {
+  const t = matchCounter(user.totp_secret, code);
+  if (t === null) return false;
+  const res = db.prepare(
+    'UPDATE users SET totp_last_counter = ? WHERE id = ? AND (totp_last_counter IS NULL OR totp_last_counter < ?)'
+  ).run(t, user.id, t);
+  return res.changes === 1;
 }
 
 /**
@@ -119,6 +141,7 @@ function generateBackupCodes(userId) {
  * Marks the code used so it cannot be reused.
  */
 function consumeBackupCode(userId, code) {
+  if (typeof code !== 'string') return false;
   const hash = hashBackupCode(code.toUpperCase().trim());
   const row  = db.prepare(
     'SELECT * FROM totp_backup_codes WHERE user_id = ? AND code_hash = ? AND used_at IS NULL'
@@ -148,7 +171,7 @@ function consumeMfaToken(token) {
 }
 
 module.exports = {
-  generateSecret, verifyCode, buildSetupPayload,
+  generateSecret, verifyCode, verifyUserCode, buildSetupPayload,
   generateBackupCodes, consumeBackupCode,
   issueMfaToken, consumeMfaToken,
   base32Encode, base32Decode, hotp,

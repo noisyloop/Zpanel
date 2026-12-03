@@ -7,8 +7,9 @@ const db     = require('../../db');
 
 // ── Cron expression validation ────────────────────────────────────────────────
 
-// Allowed cron command characters — no shell metacharacters
-const CMD_RE = /^[a-zA-Z0-9 /._@%+:=\-]{1,512}$/;
+// Allowed cron command characters — no shell metacharacters. '%' is excluded
+// because crontab turns it into a newline / stdin for the command.
+const CMD_RE = /^[a-zA-Z0-9 /._@+:=\-]{1,512}$/;
 
 const FIELD_LIMITS = [
   { name: 'minute',  min: 0, max: 59 },
@@ -55,14 +56,19 @@ function validateField(value, { name, min, max }) {
 }
 
 function validateExpression(expr) {
+  if (typeof expr !== 'string') throw new Error('Cron expression must be a string');
   const parts = expr.trim().split(/\s+/);
   if (parts.length !== 5) throw new Error('Cron expression must have 5 fields: min hour dom mon dow');
-  parts.forEach((p, i) => validateField(p, FIELD_LIMITS[i]));
-  return expr.trim();
+  parts.forEach((p, i) => {
+    if (!/^[0-9*,\/-]+$/.test(p)) throw new Error(`Invalid cron ${FIELD_LIMITS[i].name} field: "${p}"`);
+    validateField(p, FIELD_LIMITS[i]);
+  });
+  // Normalise to single spaces so no newline can reach the crontab
+  return parts.join(' ');
 }
 
 function validateCommand(cmd) {
-  if (!CMD_RE.test(cmd)) {
+  if (typeof cmd !== 'string' || !CMD_RE.test(cmd)) {
     throw new Error('Command contains disallowed characters');
   }
   return cmd.trim();
@@ -104,6 +110,25 @@ function writeCrontab(systemUser, content) {
 }
 
 // ── Job CRUD ──────────────────────────────────────────────────────────────────
+
+// ── System user authorisation ─────────────────────────────────────────────────
+// A job may only target a Linux account the panel provisioned (system_users).
+// Regular users may only target their own; admins any provisioned account.
+// Arbitrary accounts (root, www-data, mysql, other tenants) are refused.
+
+function resolveSystemUser(user, requested) {
+  if (user.role === 'admin') {
+    const row = db.prepare('SELECT system_user FROM system_users WHERE system_user = ?').get(requested);
+    if (!row) throw Object.assign(new Error('Unknown system user — provision it first'), { code: 'FORBIDDEN' });
+    return row.system_user;
+  }
+  const own = db.prepare('SELECT system_user FROM system_users WHERE user_id = ?').get(user.sub);
+  if (!own) throw Object.assign(new Error('No system user provisioned for this account'), { code: 'FORBIDDEN' });
+  if (requested && requested !== own.system_user) {
+    throw Object.assign(new Error('You may only manage your own system user crontab'), { code: 'FORBIDDEN' });
+  }
+  return own.system_user;
+}
 
 function createJob(userId, systemUser, expression, command) {
   expression = validateExpression(expression);
@@ -179,7 +204,7 @@ function syncCrontab(systemUser) {
 }
 
 module.exports = {
-  validateExpression, validateCommand, buildExpression,
+  validateExpression, validateCommand, buildExpression, resolveSystemUser,
   createJob, updateJob, deleteJob, listJobs,
   readCrontab, writeCrontab, syncCrontab,
 };

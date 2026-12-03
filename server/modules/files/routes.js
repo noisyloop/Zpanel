@@ -18,7 +18,7 @@ const upload = multer({
 router.get('/', requireAuth, (req, res) => {
   const userPath = req.query.path || '/';
   try {
-    const entries = files.listDir(userPath);
+    const entries = files.listDir(userPath, files.rootFor(req.user));
     audit(req, 'file_list', userPath, null, 'ok');
     res.json({ path: userPath, entries });
   } catch (err) {
@@ -32,9 +32,9 @@ router.get('/download', requireAuth, (req, res) => {
   const userPath = req.query.path;
   if (!userPath) return res.status(400).json({ error: 'path required' });
   try {
-    const { stream, stat, name } = files.readStream(userPath);
+    const { stream, stat, name } = files.readStream(userPath, files.rootFor(req.user));
     audit(req, 'file_download', userPath, null, 'ok');
-    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${name.replace(/[^a-zA-Z0-9._-]/g, '_')}"`);
     res.setHeader('Content-Length', stat.size);
     res.setHeader('Content-Type', 'application/octet-stream');
     stream.pipe(res);
@@ -49,10 +49,11 @@ router.post('/upload', requireAuth, upload.single('file'), (req, res) => {
   const destDir = req.query.dir || '/';
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
   try {
-    const saved = files.saveUpload(req.file.path, destDir, req.file.originalname);
+    const saved = files.saveUpload(req.file.path, destDir, req.file.originalname, files.rootFor(req.user));
     audit(req, 'file_upload', saved, { originalname: req.file.originalname }, 'ok');
     res.json({ ok: true, path: saved });
   } catch (err) {
+    try { require('fs').unlinkSync(req.file.path); } catch { /* moved or gone */ }
     const status = err.code === 'FORBIDDEN' ? 403 : 500;
     res.status(status).json({ error: err.message });
   }
@@ -63,7 +64,7 @@ router.post('/rename', requireAuth, (req, res) => {
   const { from, to } = req.body;
   if (!from || !to) return res.status(400).json({ error: 'from and to required' });
   try {
-    files.rename(from, to);
+    files.rename(from, to, files.rootFor(req.user));
     audit(req, 'file_rename', from, { to }, 'ok');
     res.json({ ok: true });
   } catch (err) {
@@ -77,7 +78,7 @@ router.delete('/', requireAuth, (req, res) => {
   const userPath = req.query.path;
   if (!userPath) return res.status(400).json({ error: 'path required' });
   try {
-    files.remove(userPath);
+    files.remove(userPath, files.rootFor(req.user));
     audit(req, 'file_delete', userPath, null, 'ok');
     res.json({ ok: true });
   } catch (err) {
@@ -91,7 +92,7 @@ router.post('/mkdir', requireAuth, (req, res) => {
   const userPath = req.query.path || req.body?.path;
   if (!userPath) return res.status(400).json({ error: 'path required' });
   try {
-    files.mkdir(userPath);
+    files.mkdir(userPath, files.rootFor(req.user));
     audit(req, 'file_mkdir', userPath, null, 'ok');
     res.json({ ok: true });
   } catch (err) {

@@ -2,6 +2,7 @@ const express = require('express');
 const { requireAuth, audit } = require('../../auth');
 const ftp = require('./index');
 const db  = require('../../db');
+const { tenantRoot } = require('../../lib/paths');
 
 const router = express.Router();
 
@@ -20,7 +21,9 @@ router.post('/', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'ftpUser, password, chrootDir required' });
   }
   try {
-    const account = await ftp.createAccount(req.user.sub, ftpUser, password, chrootDir);
+    const account = await ftp.createAccount(
+      req.user.sub, ftpUser, password, chrootDir, tenantRoot(ftp.VSFTPD_CHROOT_BASE, req.user),
+    );
     audit(req, 'ftp_create', ftpUser, { chrootDir }, 'ok');
     res.status(201).json(account);
   } catch (err) {

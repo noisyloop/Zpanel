@@ -31,7 +31,7 @@ router.post('/', requireAuth, resolveDomain, (req, res) => {
     return res.status(400).json({ error: 'type, name, value required' });
   }
   try {
-    const record = dns.addRecord(req.domain.id, type.toUpperCase(), name, value, ttl, priority);
+    const record = dns.addRecord(req.domain.id, String(type).toUpperCase(), name, value, ttl, priority);
     const all    = dns.listRecords(req.domain.id);
     dns.writeZoneFile(req.domain.domain, req.user.username, all);
     audit(req, 'dns_add', req.domain.domain, { type, name, value }, 'ok');
@@ -44,7 +44,7 @@ router.post('/', requireAuth, resolveDomain, (req, res) => {
 // PUT /api/domains/:domainId/dns/:recordId — update record
 router.put('/:recordId', requireAuth, resolveDomain, (req, res) => {
   try {
-    const record = dns.updateRecord(parseInt(req.params.recordId, 10), req.body);
+    const record = dns.updateRecord(req.domain.id, parseInt(req.params.recordId, 10), req.body);
     const all    = dns.listRecords(req.domain.id);
     dns.writeZoneFile(req.domain.domain, req.user.username, all);
     audit(req, 'dns_update', req.domain.domain, { recordId: req.params.recordId }, 'ok');
@@ -57,7 +57,7 @@ router.put('/:recordId', requireAuth, resolveDomain, (req, res) => {
 // DELETE /api/domains/:domainId/dns/:recordId — delete record
 router.delete('/:recordId', requireAuth, resolveDomain, (req, res) => {
   try {
-    dns.deleteRecord(parseInt(req.params.recordId, 10));
+    dns.deleteRecord(req.domain.id, parseInt(req.params.recordId, 10));
     const all = dns.listRecords(req.domain.id);
     dns.writeZoneFile(req.domain.domain, req.user.username, all);
     audit(req, 'dns_delete', req.domain.domain, { recordId: req.params.recordId }, 'ok');

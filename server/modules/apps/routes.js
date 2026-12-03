@@ -2,6 +2,20 @@ const express = require('express');
 const { requireAuth, audit } = require('../../auth');
 const apps = require('./index');
 const db   = require('../../db');
+const { tenantRoot } = require('../../lib/paths');
+const files = require('../files');
+
+const INSTALL_BASE = process.env.VHOST_ROOT || '/var/www';
+const userRoot = req => tenantRoot(INSTALL_BASE, req.user);
+
+// Returns an error message if domainId is set and not owned by the caller.
+function checkDomain(req, domainId) {
+  if (domainId === undefined || domainId === null || domainId === '') return null;
+  const d = db.prepare('SELECT user_id FROM domains WHERE id = ?').get(parseInt(domainId, 10));
+  if (!d) return 'Domain not found';
+  if (d.user_id !== req.user.sub && req.user.role !== 'admin') return 'Forbidden';
+  return null;
+}
 
 const router = express.Router();
 const ctx    = req => ({ user: req.user.username, ip: req.ip });
@@ -19,6 +33,9 @@ router.post('/wordpress', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'installDir, dbName, dbUser, dbPassword, siteUrl required' });
   }
 
+  const domErr = checkDomain(req, domainId);
+  if (domErr) return res.status(domErr === 'Forbidden' ? 403 : 404).json({ error: domErr });
+
   // Stream progress via SSE
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -27,7 +44,7 @@ router.post('/wordpress', requireAuth, async (req, res) => {
 
   try {
     const app = await apps.installWordPress(
-      { userId: req.user.sub, domainId, installDir, dbName, dbUser, dbPassword, siteUrl, adminEmail },
+      { userId: req.user.sub, domainId, installDir, dbName, dbUser, dbPassword, siteUrl, adminEmail, root: userRoot(req) },
       ctx(req), send
     );
     audit(req, 'app_install', 'wordpress', { installDir }, 'ok');
@@ -45,6 +62,8 @@ router.post('/ghost', requireAuth, async (req, res) => {
   if (!installDir || !siteUrl) {
     return res.status(400).json({ error: 'installDir, siteUrl required' });
   }
+  const domErr = checkDomain(req, domainId);
+  if (domErr) return res.status(domErr === 'Forbidden' ? 403 : 404).json({ error: domErr });
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -52,7 +71,7 @@ router.post('/ghost', requireAuth, async (req, res) => {
 
   try {
     const app = await apps.installGhost(
-      { userId: req.user.sub, domainId, installDir, siteUrl, pm2Name }, ctx(req), send
+      { userId: req.user.sub, domainId, installDir, siteUrl, pm2Name, root: userRoot(req) }, ctx(req), send
     );
     audit(req, 'app_install', 'ghost', { installDir }, 'ok');
     res.write(`data: ${JSON.stringify({ done: true, app })}\n\n`);
@@ -68,6 +87,8 @@ router.post('/static', requireAuth, async (req, res) => {
   if (!installDir || !archivePath) {
     return res.status(400).json({ error: 'installDir, archivePath required' });
   }
+  const domErr = checkDomain(req, domainId);
+  if (domErr) return res.status(domErr === 'Forbidden' ? 403 : 404).json({ error: domErr });
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -75,7 +96,7 @@ router.post('/static', requireAuth, async (req, res) => {
 
   try {
     const app = await apps.installStatic(
-      { userId: req.user.sub, domainId, installDir, archivePath }, ctx(req), send
+      { userId: req.user.sub, domainId, installDir, archivePath, root: userRoot(req), archiveRoot: files.rootFor(req.user) }, ctx(req), send
     );
     audit(req, 'app_install', 'static', { installDir }, 'ok');
     res.write(`data: ${JSON.stringify({ done: true, app })}\n\n`);

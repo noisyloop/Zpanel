@@ -311,7 +311,8 @@
           <!-- Query runner (shown when a DB is selected) -->
           <div id="db-query-panel" class="inline-form hidden" style="max-width:100%">
             <h3>Query Runner — <span id="db-query-name"></span></h3>
-            <p style="color:var(--muted);font-size:12px;margin-bottom:10px">SELECT, SHOW, DESCRIBE, EXPLAIN only</p>
+            <p style="color:var(--muted);font-size:12px;margin-bottom:10px">SELECT, SHOW, DESCRIBE, EXPLAIN only. Runs as this database's own user.</p>
+            <input id="db-query-password" type="password" placeholder="Database user password" autocomplete="off" />
             <textarea id="db-query-input" rows="4" placeholder="SELECT * FROM table LIMIT 10"></textarea>
             <div class="form-row">
               <button id="db-query-run-btn" class="btn-primary">Run</button>
@@ -360,7 +361,7 @@
           </table>
           <div id="cron-form" class="inline-form hidden">
             <h3>New Cron Job</h3>
-            <input id="cron-sysuser" type="text" placeholder="System user (e.g. www-data)" />
+            <input id="cron-sysuser" type="text" placeholder="System user (leave blank for your own)" />
             <div class="cron-builder">
               <label>Minute <input id="cron-min"   type="text" value="*" style="width:60px" /></label>
               <label>Hour   <input id="cron-hour"  type="text" value="*" style="width:60px" /></label>
@@ -475,7 +476,7 @@
             <input id="deploy-name"       type="text" placeholder="Hook name (e.g. my-site)" />
             <input id="deploy-dir"        type="text" placeholder="Deploy directory (/var/www/…)" />
             <input id="deploy-branch"     type="text" placeholder="Branch (default: main)" value="main" />
-            <input id="deploy-build-cmd"  type="text" placeholder="Build command (e.g. npm install --prefix /path)" />
+            <input id="deploy-build-cmd"  type="text" placeholder="Build step: npm or composer (optional)" />
             <input id="deploy-pm2-name"   type="text" placeholder="PM2 process to restart (optional)" />
             <div class="form-row">
               <button id="deploy-submit-btn" class="btn-primary">Create</button>

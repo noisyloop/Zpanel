@@ -3,6 +3,7 @@ const path = require('path');
 require('dotenv').config();
 
 const dbPath = path.resolve(process.env.DB_PATH || './db/zpanel.db');
+require('fs').mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
 const db = new Database(dbPath);
 
 db.pragma('journal_mode = WAL');
@@ -235,6 +236,8 @@ db.exec(`
   const cols = db.pragma('table_info(users)').map(c => c.name);
   if (!cols.includes('totp_secret'))  db.exec("ALTER TABLE users ADD COLUMN totp_secret  TEXT");
   if (!cols.includes('totp_enabled')) db.exec("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0");
+  // Last accepted TOTP time-step, so a code cannot be replayed within its window
+  if (!cols.includes('totp_last_counter')) db.exec("ALTER TABLE users ADD COLUMN totp_last_counter INTEGER");
 })();
 
 module.exports = db;

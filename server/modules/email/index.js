@@ -16,8 +16,23 @@ const EMAIL_RE = /^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$/;
 const LOCAL_RE = /^[a-zA-Z0-9._%+\-]+$/;
 
 function validateAddress(address) {
-  if (!EMAIL_RE.test(address)) throw new Error(`Invalid email address: ${address}`);
+  if (typeof address !== 'string' || address.length > 254 || !EMAIL_RE.test(address)) {
+    throw new Error('Invalid email address');
+  }
+  const local = address.split('@')[0];
+  // Local part becomes a maildir path component: no '.', '..', leading dots or runs of dots
+  if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) {
+    throw new Error('Invalid email address');
+  }
   return address.toLowerCase();
+}
+
+function validateQuota(quotaMb) {
+  const q = typeof quotaMb === 'number' ? quotaMb : parseInt(quotaMb, 10);
+  if (!Number.isInteger(q) || q < 1 || q > 1048576 || String(q) !== String(quotaMb).trim()) {
+    throw new Error('quotaMb must be an integer between 1 and 1048576');
+  }
+  return q;
 }
 
 function localPart(address) { return address.split('@')[0]; }
@@ -27,6 +42,10 @@ function domainPart(address) { return address.split('@')[1]; }
 
 async function createMailbox(userId, domainId, address, plainPassword, quotaMb = 500, context = {}) {
   address = validateAddress(address);
+  quotaMb = validateQuota(quotaMb);
+  if (typeof plainPassword !== 'string' || plainPassword.length < 8) {
+    throw new Error('Mailbox password must be at least 8 characters');
+  }
   const hash = await bcrypt.hash(plainPassword, SALT_ROUNDS);
 
   const row = db.prepare(
@@ -177,6 +196,8 @@ async function rebuildDovecotPasswd(context = {}) {
 // ── DKIM key generation ───────────────────────────────────────────────────────
 
 async function generateDkimKey(domain, selector = 'mail', context = {}) {
+  if (!/^[a-zA-Z0-9-]{1,63}$/.test(selector)) throw new Error('Invalid DKIM selector');
+  if (!/^[a-zA-Z0-9.-]+$/.test(domain) || domain.includes('..')) throw new Error('Invalid domain');
   const keyDir = path.join(DKIM_DIR, domain);
   fs.mkdirSync(keyDir, { recursive: true });
 
@@ -212,5 +233,5 @@ module.exports = {
   createAlias, deleteAlias, listAliases,
   rebuildPostfixMaps, rebuildDovecotPasswd,
   buildMainCfSnippet, generateDkimKey, buildEmailDnsRecords,
-  validateAddress, VIRTUAL_MAILBOX_BASE,
+  validateAddress, validateQuota, VIRTUAL_MAILBOX_BASE,
 };

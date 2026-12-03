@@ -17,6 +17,7 @@ function deriveSystemUser(panelUsername) {
 // ── Create Linux system user ──────────────────────────────────────────────────
 
 async function createSystemUser(userId, panelUsername, quotaMb = 2048, context = {}) {
+  quotaMb = validateQuotaMb(quotaMb);
   const existing = db.prepare('SELECT * FROM system_users WHERE user_id = ?').get(userId);
   if (existing) return existing;
 
@@ -86,6 +87,7 @@ async function getQuota(userId, context = {}) {
 // ── Update quota ──────────────────────────────────────────────────────────────
 
 async function setQuota(userId, quotaMb, context = {}) {
+  quotaMb = validateQuotaMb(quotaMb);
   const row = db.prepare('SELECT * FROM system_users WHERE user_id = ?').get(userId);
   if (!row) throw new Error('System user not found');
 
@@ -93,6 +95,28 @@ async function setQuota(userId, quotaMb, context = {}) {
   await shell.run('setquota', ['-u', row.system_user, quotaKb, quotaKb, '0', '0', QUOTA_FS], context);
   db.prepare('UPDATE system_users SET quota_mb = ? WHERE id = ?').run(quotaMb, row.id);
   return db.prepare('SELECT * FROM system_users WHERE id = ?').get(row.id);
+}
+
+// ── Privilege drop helper ─────────────────────────────────────────────────────
+// Returns { uid, gid, home } for a panel user's provisioned Linux account, to
+// be passed as context.runAs to shell.run(). Returns null if none provisioned.
+
+function runAsFor(userId) {
+  const row = db.prepare('SELECT * FROM system_users WHERE user_id = ?').get(userId);
+  if (!row) return null;
+  const { execFileSync } = require('child_process');
+  const uid = parseInt(execFileSync('id', ['-u', row.system_user], { encoding: 'utf8', shell: false }), 10);
+  const gid = parseInt(execFileSync('id', ['-g', row.system_user], { encoding: 'utf8', shell: false }), 10);
+  if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid === 0 || gid === 0) {
+    throw new Error(`System user ${row.system_user} has an invalid uid/gid`);
+  }
+  return { uid, gid, home: row.home_dir, systemUser: row.system_user };
+}
+
+function validateQuotaMb(quotaMb) {
+  const q = Number(quotaMb);
+  if (!Number.isInteger(q) || q < 1 || q > 10 * 1024 * 1024) throw new Error('quotaMb must be an integer between 1 and 10485760');
+  return q;
 }
 
 function getSystemUser(userId) {
@@ -105,5 +129,5 @@ function listAllSystemUsers() {
 
 module.exports = {
   createSystemUser, deleteSystemUser, getQuota, setQuota,
-  getSystemUser, listAllSystemUsers, deriveSystemUser,
+  getSystemUser, listAllSystemUsers, deriveSystemUser, runAsFor, validateQuotaMb,
 };

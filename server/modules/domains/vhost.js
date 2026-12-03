@@ -1,6 +1,7 @@
 const fs   = require('fs');
 const path = require('path');
 const shell = require('../../shell');
+const { assertWithin, assertConfigSafe } = require('../../lib/paths');
 
 const NGINX_AVAILABLE = process.env.NGINX_AVAILABLE || '/etc/nginx/sites-available';
 const NGINX_ENABLED   = process.env.NGINX_ENABLED   || '/etc/nginx/sites-enabled';
@@ -8,12 +9,18 @@ const NGINX_ENABLED   = process.env.NGINX_ENABLED   || '/etc/nginx/sites-enabled
 // Allowed doc-root base — prevents writing vhosts for arbitrary paths
 const VHOST_ROOT = process.env.VHOST_ROOT || '/var/www';
 
-function safeDocRoot(docRoot) {
+// `root` narrows the allowed base further, e.g. to VHOST_ROOT/<username>.
+// The path is interpolated into nginx config, so it must be config-safe
+// (no whitespace, ';', '{', quotes or control characters).
+function safeDocRoot(docRoot, root = VHOST_ROOT) {
+  if (typeof docRoot !== 'string') throw new Error('Invalid doc_root');
   const resolved = path.resolve(docRoot);
-  if (!resolved.startsWith(VHOST_ROOT + '/') && resolved !== VHOST_ROOT) {
+  assertConfigSafe(resolved, 'doc_root');
+  try {
+    return assertWithin(root, resolved, { allowRoot: false });
+  } catch {
     throw Object.assign(new Error('doc_root outside allowed vhost root'), { code: 'FORBIDDEN' });
   }
-  return resolved;
 }
 
 function safeDomain(domain) {
@@ -30,6 +37,13 @@ function safeDomain(domain) {
  */
 function buildVhostConfig(domain, docRoot, opts = {}) {
   const { serverAliases = [], phpFpm = null } = opts;
+  // Defence in depth: never emit config from unvalidated values.
+  safeDomain(domain);
+  assertConfigSafe(path.resolve(docRoot), 'doc_root');
+  serverAliases.forEach(safeDomain);
+  if (phpFpm && !/^(unix:\/[a-zA-Z0-9/_.-]+|127\.0\.0\.1:\d{1,5})$/.test(phpFpm)) {
+    throw new Error('Invalid php-fpm address');
+  }
   const aliasLine = serverAliases.length
     ? `    server_name ${domain} ${serverAliases.join(' ')};`
     : `    server_name ${domain};`;
@@ -71,7 +85,7 @@ ${phpBlock}
  */
 async function deployVhost(domain, docRoot, opts = {}, context = {}) {
   safeDomain(domain);
-  const absDocRoot = safeDocRoot(docRoot);
+  const absDocRoot = safeDocRoot(docRoot, opts.root || VHOST_ROOT);
 
   fs.mkdirSync(absDocRoot, { recursive: true });
 

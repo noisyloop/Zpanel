@@ -4,6 +4,9 @@ const domains = require('./index');
 const vhost   = require('./vhost');
 const dns     = require('../dns');
 const db      = require('../../db');
+const { tenantRoot } = require('../../lib/paths');
+
+const userRoot = req => tenantRoot(vhost.VHOST_ROOT, req.user);
 
 const router = express.Router();
 
@@ -33,7 +36,7 @@ router.post('/', requireAuth, async (req, res) => {
   const username = req.user.username;
   let row;
   try {
-    row = domains.create(req.user.sub, username, domain, { docRoot });
+    row = domains.create(req.user.sub, username, domain, { docRoot, root: userRoot(req) });
     audit(req, 'domain_create', domain, { docRoot: row.doc_root }, 'ok');
   } catch (err) {
     return res.status(400).json({ error: err.message });
@@ -42,7 +45,7 @@ router.post('/', requireAuth, async (req, res) => {
   // Deploy vhost (best-effort — panel works even without nginx available in dev)
   let vhostWarning = null;
   try {
-    await vhost.deployVhost(domain, row.doc_root, {}, {
+    await vhost.deployVhost(domain, row.doc_root, { root: userRoot(req) }, {
       user: req.user.username,
       ip:   req.ip,
     });
@@ -105,7 +108,7 @@ router.post('/:id/subdomains', requireAuth, async (req, res) => {
 
   const fullDomain = wildcard ? `*.${parent.domain}` : `${subdomain}.${parent.domain}`;
 
-  try { vhost.safeDomain(wildcard ? parent.domain : fullDomain); } catch (err) {
+  try { vhost.safeDomain(fullDomain); } catch (err) {
     return res.status(400).json({ error: err.message });
   }
 
@@ -115,13 +118,14 @@ router.post('/:id/subdomains', requireAuth, async (req, res) => {
 
   const username = req.user.username;
   const defaultRoot = require('path').join(
-    vhost.VHOST_ROOT, username, parent.domain, subdomain
+    vhost.VHOST_ROOT, username, parent.domain, wildcard ? '_wildcard' : subdomain
   );
 
   let row;
   try {
     row = domains.create(req.user.sub, username, fullDomain, {
       docRoot: docRoot || defaultRoot,
+      root: userRoot(req),
       isSubdomain: true,
       parentDomain: parent.domain,
     });
@@ -140,7 +144,7 @@ router.post('/:id/subdomains', requireAuth, async (req, res) => {
 
   let vhostWarning = null;
   try {
-    await vhost.deployVhost(fullDomain, row.doc_root, {}, { user: username, ip: req.ip });
+    await vhost.deployVhost(fullDomain, row.doc_root, { root: userRoot(req) }, { user: username, ip: req.ip });
   } catch (err) { vhostWarning = err.message; }
 
   audit(req, 'subdomain_create', fullDomain, { parent: parent.domain }, 'ok');

@@ -2,6 +2,7 @@ const fs   = require('fs');
 const path = require('path');
 const shell = require('../../shell');
 const db    = require('../../db');
+const { assertWithin, tenantRoot, isWithin, realpathLoose } = require('../../lib/paths');
 
 const BACKUP_DIR  = process.env.BACKUP_DIR || '/var/backups/zpanel';
 const MAX_BACKUPS = parseInt(process.env.MAX_BACKUPS || '10', 10);
@@ -22,25 +23,34 @@ function safeBackupPath(filePath) {
 //  • the user's domain document roots (rows in `domains` joined by user_id)
 //  • the user's system home directory (system_users.home_dir, if provisioned)
 // Admins bypass with explicit allowlist of VHOST_ROOT and HOME_BASE.
+//
+// SECURITY: the allowlist used to include every domains.doc_root of the user —
+// but doc_root is user-supplied, so a domain with doc_root=/var/www unlocked
+// every tenant's files. The allowed roots are now derived only from server-side
+// facts: VHOST_ROOT/<username> and the provisioned home dir. Symlinks are
+// resolved before the check.
 function safeSourceDir(userId, role, sourceDir) {
+  if (typeof sourceDir !== 'string' || /[\0-\x1f\x7f]/.test(sourceDir)) {
+    throw Object.assign(new Error('Invalid path'), { code: 'FORBIDDEN' });
+  }
   const resolved = path.resolve(sourceDir);
 
   const allowed = new Set();
   if (role === 'admin') {
-    allowed.add(VHOST_ROOT);
-    allowed.add(HOME_BASE);
+    allowed.add(path.resolve(VHOST_ROOT));
+    allowed.add(path.resolve(HOME_BASE));
+  } else {
+    const u = db.prepare('SELECT username FROM users WHERE id = ?').get(userId);
+    if (u) allowed.add(tenantRoot(VHOST_ROOT, { role: 'user', username: u.username }));
   }
-
-  // Per-user docroots
-  const docroots = db.prepare('SELECT doc_root FROM domains WHERE user_id = ?').all(userId);
-  for (const r of docroots) allowed.add(path.resolve(r.doc_root));
 
   // Per-user home directory
   const sysUser = db.prepare('SELECT home_dir FROM system_users WHERE user_id = ?').get(userId);
   if (sysUser?.home_dir) allowed.add(path.resolve(sysUser.home_dir));
 
   for (const root of allowed) {
-    if (resolved === root || resolved.startsWith(root + path.sep)) return resolved;
+    if (!isWithin(root, resolved)) continue;
+    try { return assertWithin(root, resolved); } catch { /* symlink escape — keep looking */ }
   }
 
   throw Object.assign(
@@ -145,11 +155,12 @@ async function backupDatabase(userId, role, dbName, label, context = {}) {
   try {
     const args = [
       `--host=${host}`, `--port=${port}`, `--user=${user}`,
-      pass ? `--password=${pass}` : '--no-tablespaces',
+      '--no-tablespaces',
       '--single-transaction', '--quick', '--routines',
       '--result-file', outFile, dbName,
     ];
-    const result = await shell.run('mysqldump', args, context);
+    // Password via MYSQL_PWD so it never appears in `ps` output or the audit log
+    const result = await shell.run('mysqldump', args, { ...context, env: pass ? { MYSQL_PWD: pass } : undefined });
     if (result.code !== 0) throw new Error(`mysqldump failed: ${result.stderr}`);
 
     const { size } = fs.statSync(outFile);
@@ -180,12 +191,16 @@ async function restoreFiles(backupId, userId, role, restoreDir, context = {}) {
 
   // Use safe extraction flags: don't honour stored owners, ACLs, or xattrs;
   // refuse to follow symlinks pointing outside the destination.
+  // Extract as the tenant's own Linux account when one is provisioned, so a
+  // crafted archive can never write anywhere the tenant couldn't already.
+  let runAs = null;
+  try { runAs = role === 'admin' ? null : require('../isolation').runAsFor(userId); } catch { runAs = null; }
   const result = await shell.run('tar', [
     '-xzf', backup.path,
     '-C', safe,
     '--no-same-owner',
     '--no-overwrite-dir',
-  ], context);
+  ], runAs ? { ...context, runAs } : context);
   if (result.code !== 0) throw new Error(`Restore failed: ${result.stderr}`);
   return { ok: true, restored_to: safe };
 }
