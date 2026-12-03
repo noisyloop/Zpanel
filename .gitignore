@@ -1,5 +1,7 @@
 node_modules/
 .env
 db/zpanel.db
+db/zpanel.db-shm
+db/zpanel.db-wal
 server/logs/*.log
 *.log
