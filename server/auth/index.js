@@ -84,6 +84,34 @@ function userFromAccessToken(token) {
   return { ...claims, sub: user.id, username: user.username, role: user.role };
 }
 
+// ── WebSocket tickets ─────────────────────────────────────────────────────────
+// Browsers cannot set an Authorization header on a WebSocket, so the access
+// token used to travel in the URL (?token=…) — where it lands in proxy and
+// access logs and stays valid for 15 minutes. Instead the client asks for a
+// ticket over an authenticated request: single-use, valid for 30 seconds,
+// bound to one WebSocket path.
+
+const WS_TICKET_TTL_MS = 30 * 1000;
+const wsTickets = new Map(); // ticket -> { userId, path, expires }
+
+function issueWsTicket(userId, wsPath) {
+  const now = Date.now();
+  for (const [t, v] of wsTickets) if (v.expires < now) wsTickets.delete(t);
+  const ticket = crypto.randomBytes(24).toString('hex');
+  wsTickets.set(ticket, { userId, path: wsPath, expires: now + WS_TICKET_TTL_MS });
+  return ticket;
+}
+
+/** Consume a ticket; returns the current user (DB-fresh) or throws. */
+function consumeWsTicket(ticket, wsPath) {
+  const entry = typeof ticket === 'string' ? wsTickets.get(ticket) : undefined;
+  if (entry) wsTickets.delete(ticket); // single use, even on mismatch
+  if (!entry || entry.expires < Date.now() || entry.path !== wsPath) throw new Error('Invalid ticket');
+  const user = db.prepare('SELECT id, username, role FROM users WHERE id = ?').get(entry.userId);
+  if (!user) throw new Error('User no longer exists');
+  return { sub: user.id, username: user.username, role: user.role };
+}
+
 // ── Middleware ────────────────────────────────────────────────────────────────
 
 function requireAuth(req, res, next) {
@@ -135,5 +163,6 @@ module.exports = {
   createUser, findUser, verifyPassword,
   issueAccessToken, issueRefreshToken, consumeRefreshToken,
   revokeAllRefreshTokens, verifyAccessToken, userFromAccessToken,
+  issueWsTicket, consumeWsTicket,
   requireAuth, requireAdmin, audit,
 };

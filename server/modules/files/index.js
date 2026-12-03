@@ -1,6 +1,7 @@
 const fs    = require('fs');
 const path  = require('path');
 const { assertWithin, tenantRoot } = require('../../lib/paths');
+const safefs = require('../../lib/safefs');
 require('dotenv').config();
 
 const FILE_ROOT = path.resolve(process.env.FILE_ROOT || '/var/www');
@@ -22,34 +23,29 @@ function rootFor(user) {
   return root;
 }
 
+// All operations below go through lib/safefs, which pins each parent
+// directory by file descriptor and verifies it via /proc/self/fd, so a symlink
+// swapped in after safePath() has checked the path cannot redirect them.
+
 // ── Directory listing ─────────────────────────────────────────────────────────
 
 function listDir(userPath, root = FILE_ROOT) {
   const abs = safePath(userPath, root);
-  const entries = fs.readdirSync(abs, { withFileTypes: true });
-  return entries.map(e => {
-    const fullPath = path.join(abs, e.name);
-    let stat;
-    // lstat: never follow symlinks when describing entries
-    try { stat = fs.lstatSync(fullPath); } catch { stat = null; }
-    return {
-      name:     e.name,
-      type:     e.isDirectory() ? 'dir' : e.isSymbolicLink() ? 'symlink' : 'file',
-      size:     stat?.size ?? 0,
-      mode:     stat ? (stat.mode & 0o777).toString(8).padStart(3, '0') : '???',
-      modified: stat?.mtime?.toISOString() ?? null,
-    };
-  });
+  return safefs.listDir(root, abs).map(({ dirent: e, stat }) => ({
+    name:     e.name,
+    type:     e.isDirectory() ? 'dir' : e.isSymbolicLink() ? 'symlink' : 'file',
+    size:     stat?.size ?? 0,
+    mode:     stat ? (stat.mode & 0o777).toString(8).padStart(3, '0') : '???',
+    modified: stat?.mtime?.toISOString() ?? null,
+  }));
 }
 
 // ── Read file as stream ───────────────────────────────────────────────────────
 
 function readStream(userPath, root = FILE_ROOT) {
-  const abs  = safePath(userPath, root);
-  const stat = fs.statSync(abs);
-  if (stat.isDirectory()) throw Object.assign(new Error('Is a directory'), { code: 'EISDIR' });
-  if (!stat.isFile())     throw Object.assign(new Error('Not a regular file'), { code: 'FORBIDDEN' });
-  return { stream: fs.createReadStream(abs), stat, name: path.basename(abs) };
+  const abs = safePath(userPath, root, { allowRoot: false });
+  const { fd, stat } = safefs.openRead(root, abs);
+  return { stream: fs.createReadStream(null, { fd }), stat, name: path.basename(abs) };
 }
 
 // ── Rename ────────────────────────────────────────────────────────────────────
@@ -57,48 +53,36 @@ function readStream(userPath, root = FILE_ROOT) {
 function rename(fromPath, toPath, root = FILE_ROOT) {
   const absFrom = safePath(fromPath, root, { noFollowFinal: true, allowRoot: false });
   const absTo   = safePath(toPath,   root, { noFollowFinal: true, allowRoot: false });
-  fs.renameSync(absFrom, absTo);
+  safefs.rename(root, absFrom, absTo);
 }
 
 // ── Delete ────────────────────────────────────────────────────────────────────
 
 function remove(userPath, root = FILE_ROOT) {
-  const abs  = safePath(userPath, root, { noFollowFinal: true, allowRoot: false });
-  const stat = fs.lstatSync(abs);
-  if (stat.isDirectory()) {
-    fs.rmSync(abs, { recursive: true, force: true });
-  } else {
-    fs.unlinkSync(abs); // removes a symlink itself, never its target
-  }
+  const abs = safePath(userPath, root, { noFollowFinal: true, allowRoot: false });
+  // Trash lives at FILE_ROOT/.zpanel-trash: outside every tenant root
+  // (usernames cannot contain '.'), so tenants cannot touch it.
+  safefs.remove(root, abs, FILE_ROOT);
 }
 
 // ── Create directory ──────────────────────────────────────────────────────────
 
 function mkdir(userPath, root = FILE_ROOT) {
   const abs = safePath(userPath, root);
-  fs.mkdirSync(abs, { recursive: true });
+  safefs.mkdirp(root, abs).close();
 }
 
 // ── Save uploaded file ────────────────────────────────────────────────────────
-// multer writes to a temp path; this moves it to the destination dir.
+// multer writes to a temp path; this copies it into the destination dir.
 
 function saveUpload(tempPath, destDir, originalName, root = FILE_ROOT) {
   const absDir  = safePath(destDir, root);
   // Strip any directory components from the original filename
   let safeName = path.basename(originalName).replace(/[^a-zA-Z0-9._-]/g, '_');
   if (safeName === '.' || safeName === '..' || !safeName) safeName = 'upload';
-  fs.mkdirSync(absDir, { recursive: true });
-  const destPath = assertWithin(root, path.join(absDir, safeName), { noFollowFinal: true });
-  // Never write through an existing symlink at the destination
-  try { if (fs.lstatSync(destPath).isSymbolicLink()) fs.unlinkSync(destPath); } catch { /* absent */ }
-  try {
-    fs.renameSync(tempPath, destPath);
-  } catch (err) {
-    if (err.code !== 'EXDEV') throw err;
-    fs.copyFileSync(tempPath, destPath);
-    fs.unlinkSync(tempPath);
-  }
-  return destPath;
+  const dest = safefs.writeFrom(root, absDir, safeName, tempPath);
+  try { fs.unlinkSync(tempPath); } catch { /* already gone */ }
+  return dest;
 }
 
 module.exports = { safePath, rootFor, listDir, readStream, rename, remove, mkdir, saveUpload, FILE_ROOT };

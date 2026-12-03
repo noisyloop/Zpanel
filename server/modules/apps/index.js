@@ -126,22 +126,37 @@ async function installGhost({ userId, domainId, installDir, siteUrl, pm2Name, ro
   }
   fs.mkdirSync(absDir, { recursive: true });
 
+  // SECURITY: Ghost is installed and run as the tenant's own Linux user, in
+  // that user's PM2 daemon — never as root. Admins without a system user
+  // fall back to root's daemon (they are already root-equivalent).
+  const owner = db.prepare('SELECT role FROM users WHERE id = ?').get(userId);
+  const runAs = require('../isolation').runAsFor(userId);
+  if (!runAs && owner?.role !== 'admin') {
+    throw new Error('Provision a system user for this account before installing Ghost');
+  }
+  const userCtx = runAs ? { ...context, runAs } : context;
+  if (runAs) {
+    const own = await shell.run('chown', ['-R', `${runAs.systemUser}:${runAs.systemUser}`, absDir], context);
+    if (own.code !== 0) throw new Error(`chown failed: ${own.stderr}`);
+  }
+
   log(onLog, 'Installing Ghost via npm…');
-  const install = await shell.run('npm', ['install', '--prefix', absDir, 'ghost-cli', '--production'], context);
+  const install = await shell.run('npm', ['install', '--prefix', absDir, 'ghost-cli', '--production'], userCtx);
   if (install.code !== 0) throw new Error(`npm install failed: ${install.stderr}`);
 
   log(onLog, 'Writing Ghost config…');
   writeGhostConfig(absDir, siteUrl);
+  if (runAs) await shell.run('chown', ['-R', `${runAs.systemUser}:${runAs.systemUser}`, absDir], context);
 
   const name = pm2Name || `ghost-${crypto.randomBytes(3).toString('hex')}`;
 
-  log(onLog, `Starting with PM2 as "${name}"…`);
+  log(onLog, `Starting with PM2 as "${name}"${runAs ? ` (user ${runAs.systemUser})` : ''}…`);
   const startArgs = ['start', path.join(absDir, 'node_modules/.bin/ghost'),
     '--name', name, '--cwd', absDir];
-  const start = await shell.run('pm2', startArgs, context);
+  const start = await shell.run('pm2', startArgs, userCtx);
   if (start.code !== 0) throw new Error(`PM2 start failed: ${start.stderr}`);
 
-  await shell.run('pm2', ['save'], context);
+  await shell.run('pm2', ['save'], userCtx);
 
   const row = db.prepare(
     `INSERT INTO installed_apps (user_id, domain_id, app_type, app_version, install_dir, pm2_name, status)
@@ -213,8 +228,9 @@ async function uninstall(id, context = {}, onLog) {
   // Stop PM2 process if present
   if (app.pm2_name) {
     try {
-      await shell.run('pm2', ['delete', app.pm2_name], context);
-      await shell.run('pm2', ['save'], context);
+      const pctx = require('../processes').contextForUser(app.user_id, context);
+      await shell.run('pm2', ['delete', app.pm2_name], pctx);
+      await shell.run('pm2', ['save'], pctx);
       log(onLog, `Stopped PM2 process "${app.pm2_name}".`);
     } catch { /* process may already be gone */ }
   }

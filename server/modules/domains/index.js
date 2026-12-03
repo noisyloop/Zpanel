@@ -31,7 +31,7 @@ function get(id) {
 }
 
 function getByDomain(domain) {
-  return db.prepare('SELECT * FROM domains WHERE domain = ?').get(domain);
+  return db.prepare('SELECT * FROM domains WHERE lower(domain) = lower(?)').get(domain);
 }
 
 function remove(id) {

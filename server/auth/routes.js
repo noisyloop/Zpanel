@@ -199,6 +199,13 @@ router.post('/logout', auth.requireAuth, (req, res) => {
   res.clearCookie('refresh_token').json({ ok: true });
 });
 
+// POST /api/auth/ws-ticket { path: '/ws/stats' | '/ws/logs' } — one-time WS ticket
+router.post('/ws-ticket', auth.requireAuth, (req, res) => {
+  const wsPath = req.body?.path;
+  if (!['/ws/stats', '/ws/logs'].includes(wsPath)) return res.status(400).json({ error: 'invalid path' });
+  res.json({ ticket: auth.issueWsTicket(req.user.sub, wsPath) });
+});
+
 // GET /api/auth/me
 router.get('/me', auth.requireAuth, (req, res) => {
   res.json({ id: req.user.sub, username: req.user.username, role: req.user.role });

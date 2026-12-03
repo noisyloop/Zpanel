@@ -134,6 +134,12 @@
             <tbody id="domains-tbody"></tbody>
           </table>
           <p id="domains-error" class="error"></p>
+          <div id="domain-claims" class="hidden" style="margin-top:12px">
+            <h3>Pending ownership verification</h3>
+            <p style="color:var(--muted);font-size:12px">Publish the TXT record at your DNS provider, wait for it to propagate, then click Verify.</p>
+            <table><thead><tr><th>Domain</th><th>TXT name</th><th>TXT value</th><th></th></tr></thead>
+              <tbody id="domain-claims-tbody"></tbody></table>
+          </div>
 
           <!-- Add domain form (inline) -->
           <div id="domain-form" class="inline-form hidden">

@@ -218,6 +218,18 @@ db.exec(`
     created_at  TEXT    NOT NULL DEFAULT (datetime('now'))
   );
 
+  -- Pending domain ownership proofs (see modules/domains/verify.js).
+  -- A claim reserves nothing; the domain row is created only once verified.
+  CREATE TABLE IF NOT EXISTS domain_claims (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    domain      TEXT    NOT NULL,
+    doc_root    TEXT,
+    token       TEXT    NOT NULL,
+    created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(user_id, domain)
+  );
+
   -- Phase 6: Per-user notification preferences
   CREATE TABLE IF NOT EXISTS notification_prefs (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -238,6 +250,13 @@ db.exec(`
   if (!cols.includes('totp_enabled')) db.exec("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0");
   // Last accepted TOTP time-step, so a code cannot be replayed within its window
   if (!cols.includes('totp_last_counter')) db.exec("ALTER TABLE users ADD COLUMN totp_last_counter INTEGER");
+})();
+
+// ftp_accounts was created without the password column the FTP module
+// writes, so every FTP account creation failed. Add it.
+(function migrateFtp() {
+  const cols = db.pragma('table_info(ftp_accounts)').map(c => c.name);
+  if (!cols.includes('password')) db.exec("ALTER TABLE ftp_accounts ADD COLUMN password TEXT NOT NULL DEFAULT '!'");
 })();
 
 module.exports = db;

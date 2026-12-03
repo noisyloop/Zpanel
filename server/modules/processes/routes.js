@@ -17,10 +17,7 @@ function requireProcessOwner(req, res, next) {
 // GET /api/processes — list all PM2 processes
 router.get('/', requireAuth, async (req, res) => {
   try {
-    const list = await pm2.list(ctx(req));
-    if (req.user.role === 'admin') return res.json(list);
-    const owned = pm2.ownedNames(req.user.sub);
-    res.json(list.filter(p => owned.has(p.name)));
+    res.json(await pm2.listFor(req.user, ctx(req)));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -29,7 +26,7 @@ router.get('/', requireAuth, async (req, res) => {
 // POST /api/processes/:name/start
 router.post('/:name/start', requireAuth, requireProcessOwner, async (req, res) => {
   try {
-    await pm2.start(req.params.name, ctx(req));
+    await pm2.start(req.params.name, pm2.contextForName(req.params.name, ctx(req)));
     audit(req, 'pm2_start', req.params.name, null, 'ok');
     res.json({ ok: true });
   } catch (err) { res.status(400).json({ error: err.message }); }
@@ -38,7 +35,7 @@ router.post('/:name/start', requireAuth, requireProcessOwner, async (req, res) =
 // POST /api/processes/:name/stop
 router.post('/:name/stop', requireAuth, requireProcessOwner, async (req, res) => {
   try {
-    await pm2.stop(req.params.name, ctx(req));
+    await pm2.stop(req.params.name, pm2.contextForName(req.params.name, ctx(req)));
     audit(req, 'pm2_stop', req.params.name, null, 'ok');
     res.json({ ok: true });
   } catch (err) { res.status(400).json({ error: err.message }); }
@@ -47,7 +44,7 @@ router.post('/:name/stop', requireAuth, requireProcessOwner, async (req, res) =>
 // POST /api/processes/:name/restart
 router.post('/:name/restart', requireAuth, requireProcessOwner, async (req, res) => {
   try {
-    await pm2.restart(req.params.name, ctx(req));
+    await pm2.restart(req.params.name, pm2.contextForName(req.params.name, ctx(req)));
     audit(req, 'pm2_restart', req.params.name, null, 'ok');
     res.json({ ok: true });
   } catch (err) { res.status(400).json({ error: err.message }); }
@@ -56,7 +53,7 @@ router.post('/:name/restart', requireAuth, requireProcessOwner, async (req, res)
 // DELETE /api/processes/:name
 router.delete('/:name', requireAuth, requireProcessOwner, async (req, res) => {
   try {
-    await pm2.remove(req.params.name, ctx(req));
+    await pm2.remove(req.params.name, pm2.contextForName(req.params.name, ctx(req)));
     audit(req, 'pm2_delete', req.params.name, null, 'ok');
     res.json({ ok: true });
   } catch (err) { res.status(400).json({ error: err.message }); }
