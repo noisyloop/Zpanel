@@ -120,6 +120,20 @@ async function dropDatabase(id) {
   return row;
 }
 
+// Revoke a tenant's MySQL login but keep their data (used when a panel user
+// is deleted without purge).
+async function dropDbUser(dbUserRaw) {
+  const dbUser = sanitise(dbUserRaw, 'database user');
+  assertNotReserved(dbUser, 'Database user');
+  const conn = await getConn().getConnection();
+  try {
+    await conn.query(`DROP USER IF EXISTS ?@'localhost'`, [dbUser]);
+    await conn.query('FLUSH PRIVILEGES');
+  } finally {
+    conn.release();
+  }
+}
+
 function listDatabases(userId) {
   return db.prepare('SELECT * FROM databases WHERE user_id = ? ORDER BY db_name').all(userId);
 }
@@ -199,6 +213,6 @@ async function runQuery(dbName, dbUser, dbPassword, query) {
 }
 
 module.exports = {
-  createDatabase, dropDatabase, listDatabases, listAllDatabases,
+  createDatabase, dropDatabase, dropDbUser, listDatabases, listAllDatabases,
   getTables, runQuery, sanitise,
 };

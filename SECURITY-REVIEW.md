@@ -46,21 +46,36 @@ Status legend: ✅ fixed and covered by a regression test in `server/security.te
 | **Deleting any user who had ever logged in failed** (`FOREIGN KEY constraint failed` on `audit_log`), so accounts could never be revoked. | ✅ Audit rows are detached (the username is kept) inside a transaction before the delete. |
 | Changing your own password didn't need the current one (the client faked it with an extra login) and left other sessions alive. | ✅ The server verifies `currentPassword`, revokes all refresh tokens, re-issues one for the current session, and rate-limits the endpoint. |
 | A TOTP code could be replayed within its validity window. | ✅ The last accepted time-step is stored and only newer steps are accepted. Comparison is constant-time. TOTP management endpoints are rate-limited. |
-| The browser client inserted many server values unescaped into `innerHTML` (DNS values, SQL results, deploy output, webhook commit messages, error text). Only the CSP prevented stored XSS. | ☑ Every interpolation goes through `esc()`. Inline-handler string arguments use `jsArg()` (JSON + HTML escaping). |
+| The browser client inserted many server values unescaped into `innerHTML` (DNS values, SQL results, deploy output, webhook commit messages, error text). Only the CSP prevented stored XSS. | ☑ Every interpolation goes through `esc()`. Buttons no longer use inline handlers at all (see follow-up F7). |
 | Default admin password `changeme`. | ☑ Uses `ADMIN_PASSWORD`, or a random password printed once. |
 | `.env.example` JWT secrets accepted in production. | ☑ Startup refuses short or placeholder secrets when `NODE_ENV=production`. |
 | MySQL root password on the `mysqldump` command line (visible in `ps` and the shell audit log). | ☑ Passed via `MYSQL_PWD`. `--password=` removed from the shell whitelist. |
 | Four test suites failed on a fresh checkout (`db/` directory missing). | ☑ `db.js` creates the directory (mode 0700). |
 
-## Residual risks / follow-ups (not fixed here)
+## Follow-ups — fixed in the second round
 
-- ⚠ **Ghost apps run as root under the shared PM2 daemon.** Fixing this needs a per-user PM2 daemon (or systemd user units) — a bigger change.
-- ⚠ **No domain ownership verification.** Any user can claim any not-yet-claimed domain name (and issue a certificate for it). Add a DNS TXT or HTTP challenge before activation.
-- ⚠ **Deleting a user doesn't clean up system resources** (vhosts, crontab, MySQL accounts, Linux user, FTP account). Add a deprovisioning step.
-- ⚠ **Path checks are check-then-use.** A tenant who can write to their own tree concurrently could race a symlink swap. Running file operations as the tenant's uid (like deploys now do), or using `openat`/`O_NOFOLLOW`, would close it.
-- ⚠ The shell whitelist validates each argument against a per-command set, not by position. It is no longer reachable with user-chosen commands, but per-call argument templates would be sturdier.
-- ⚠ Access tokens are still in `localStorage` and passed in WebSocket URLs (which can end up in proxy logs).
-- ⚠ **Functional, pre-existing:** the CSP (correctly) blocks inline `onclick=` attributes, so many table buttons (Delete, DNS, Renew, …) do nothing. Move them to `addEventListener`. **Do not add `'unsafe-inline'` to `script-src`.** The file-download link also navigates without the `Authorization` header, so it gets a 401.
+The residual risks left open by the first round, all now closed.
+
+| # | Residual risk | Fix |
+|---|---------------|-----|
+| F1 | **Ghost apps ran as root under the shared PM2 daemon.** A Ghost (or npm install script) compromise was a root compromise. | ✅ Each tenant gets their **own PM2 daemon running as their Linux user** (`HOME` selects `~/.pm2`). Ghost files are `chown`ed to the tenant; `npm install`, `pm2 start` and `pm2 save` run with the tenant's uid/gid. Process actions, log tailing, deploy restarts and uninstall are routed to the owning daemon. Admins see every daemon; legacy root-daemon processes are still listed for their owner. |
+| F2 | **No domain ownership verification.** | ✅ Non-admins must publish a DNS TXT record `_zpanel-challenge.<domain>` = `zpanel-verify=<random>` before a domain is created (`POST /api/domains` → `202` + claim; `POST /api/domains/claims/:id/verify`). Pending claims reserve nothing and expire after 7 days. The first successful verification discards everyone else's claims. Names under a domain you already own are exempt; names under **another** account's domain are always refused (even with verification off). Domain lookups are now case-insensitive. Tests: `domains/verify.test.js`. |
+| F3 | **Deleting a user left their resources live.** | ✅ `DELETE /api/users/:id` deprovisions first and reports each step: PM2 apps and the tenant daemon, cron jobs and crontab, vhosts, DNS zones, FTP logins, mailboxes and aliases (Postfix and Dovecot maps rebuilt), MySQL logins, and the Linux account. Data is kept by default; `?purge=true` also deletes databases, maildirs, app and web files, backups and the home directory. An admin purge never deletes `VHOST_ROOT`. Self-deletion is refused. Tests: `users/deprovision.test.js`. |
+| F4 | **File manager path checks were check-then-use** (symlink-swap race). | ✅ New `server/lib/safefs.js` emulates `openat`. It opens the parent directory, verifies the pinned fd with `/proc/self/fd`, then works on single names under it with `O_NOFOLLOW`. Uploads write to an `O_EXCL` temp file and then `rename`. Directory deletes first move the tree into a root-only `.zpanel-trash`. Tests include a real swap after pinning. On systems without `/proc` it falls back to check-then-use. |
+| F5 | **Shell whitelist matched arguments individually, not by position.** `chmod 4777 /bin/bash` and `crontab /tmp/x` passed because each word matched some pattern. | ✅ Each command lists exact **call templates**: the same length, matched position by position. Value positions can't take flags or `..` segments; arguments must be strings. Commands no caller uses (`crontab`, `mysql`, `postfix`, `vsftpd`, …) were removed. Tests cover every real call shape and recombination attacks. |
+| F6 | **Access tokens in `localStorage` and WebSocket URLs.** | ✅ The access token lives only in memory. After a reload the session comes back from the httpOnly `SameSite=Strict` refresh cookie, and refreshes are single-flight because refresh tokens rotate. WebSockets use a **single-use, 30-second, path-bound ticket** (`POST /api/auth/ws-ticket`); `?token=` is gone. |
+| F7 | **Buttons dead under the CSP; downloads got 401.** | ☑ Every inline `onclick=` was replaced by `data-action` and `data-args` plus one delegated listener with an action allowlist; the CSP is unchanged. File and backup downloads use an authenticated `fetch` and a blob URL. Verified in Chromium: DNS, delete and confirm buttons, file download, live stats and session restore after reload. |
+
+**Pre-existing bugs found and fixed along the way:**
+- `ftp_accounts` had no `password` column, so creating an FTP account always failed. A migration adds it.
+- The live-stats WebSocket never connected. Two path-bound `WebSocket.Server`s on one HTTP server abort each other's handshakes; upgrades are now routed by hand.
+- After a successful refresh, boot parsed the stale `401` response.
+- The Dovecot users path was hard-coded; it is now `DOVECOT_USERS_FILE`.
+
+**Remaining limitations (by design / environment):**
+- ⚠ Per-tenant PM2 daemons do not resurrect after a reboot unless `pm2 startup` is configured for each tenant user (or a systemd unit per tenant is added).
+- ⚠ A tenant can't verify, inside the panel, a domain whose nameservers already point at this panel's DNS, because the TXT record would have to be created here first. An admin can add such domains directly.
+- ⚠ `safefs` race protection needs Linux `/proc`.
 
 ## Breaking changes for operators
 
@@ -70,3 +85,9 @@ Status legend: ✅ fixed and covered by a regression test in `server/security.te
 - The SQL query runner needs the database user's password.
 - `PUT /api/isolation/quota` is admin-only and takes `{ userId, quotaMb }`.
 - `POST /api/cron` ignores `systemUser` for non-admins.
+- **Second round:**
+  - Non-admins adding a domain get `202` and a TXT challenge instead of `201`. Set `DOMAIN_VERIFICATION=off` to restore the old behaviour.
+  - WebSocket clients must fetch a ticket from `POST /api/auth/ws-ticket` and connect with `?ticket=`. `?token=` is no longer accepted.
+  - `DELETE /api/users/:id` now revokes everything on the host; add `?purge=true` to also delete data.
+  - Ghost installs for non-admins need a provisioned system user. Existing Ghost apps keep running in root's daemon until they are reinstalled.
+  - Only the exact shell call shapes the panel itself makes are accepted.

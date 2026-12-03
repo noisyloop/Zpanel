@@ -7,6 +7,7 @@ const shell = require('../../shell');
 const VIRTUAL_MAILBOX_BASE = process.env.VIRTUAL_MAILBOX_BASE || '/var/mail/vhosts';
 const POSTFIX_DIR          = process.env.POSTFIX_DIR          || '/etc/postfix';
 const DKIM_DIR             = process.env.DKIM_DIR             || '/etc/opendkim/keys';
+const DOVECOT_USERS_FILE   = process.env.DOVECOT_USERS_FILE   || '/etc/dovecot/zpanel-users';
 
 const SALT_ROUNDS = 10;
 
@@ -74,6 +75,15 @@ async function deleteMailbox(id, context = {}) {
 
   await rebuildPostfixMaps(context);
   return box;
+}
+
+// Delete one mailbox's maildir (path derived from a validated address only).
+function removeMaildir(address) {
+  address = validateAddress(address);
+  const maildir = path.join(VIRTUAL_MAILBOX_BASE, domainPart(address), localPart(address));
+  const base = path.resolve(VIRTUAL_MAILBOX_BASE);
+  if (!path.resolve(maildir).startsWith(base + path.sep)) throw new Error('Invalid maildir');
+  fs.rmSync(maildir, { recursive: true, force: true });
 }
 
 function listMailboxes(userId) {
@@ -187,8 +197,8 @@ async function rebuildDovecotPasswd(context = {}) {
   const mailboxes = db.prepare('SELECT * FROM mailboxes').all();
   const lines     = mailboxes.map(buildDovecotUserLine).join('\n');
   try {
-    fs.mkdirSync('/etc/dovecot', { recursive: true });
-    fs.writeFileSync('/etc/dovecot/zpanel-users', lines + '\n', { mode: 0o640 });
+    fs.mkdirSync(path.dirname(DOVECOT_USERS_FILE), { recursive: true });
+    fs.writeFileSync(DOVECOT_USERS_FILE, lines + '\n', { mode: 0o640 });
     await shell.run('doveadm', ['reload'], context);
   } catch { /* not installed in dev */ }
 }
@@ -233,5 +243,5 @@ module.exports = {
   createAlias, deleteAlias, listAliases,
   rebuildPostfixMaps, rebuildDovecotPasswd,
   buildMainCfSnippet, generateDkimKey, buildEmailDnsRecords,
-  validateAddress, validateQuota, VIRTUAL_MAILBOX_BASE,
+  validateAddress, validateQuota, removeMaildir, VIRTUAL_MAILBOX_BASE,
 };

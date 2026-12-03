@@ -259,3 +259,30 @@ describe('users: an account with audit history can be deleted', () => {
     expect(db.prepare('SELECT COUNT(*) n FROM api_keys WHERE user_id = ?').get(u.id).n).toBe(0);
   });
 });
+
+describe('WebSocket tickets (no tokens in URLs)', () => {
+  const auth = require('./auth');
+  let uid;
+  beforeAll(() => { uid = require('./modules/users').createUser('wsuser', 'password123').id; });
+
+  test('a ticket works once, for its own path only', () => {
+    const t = auth.issueWsTicket(uid, '/ws/stats');
+    expect(auth.consumeWsTicket(t, '/ws/stats').username).toBe('wsuser');
+    expect(() => auth.consumeWsTicket(t, '/ws/stats')).toThrow('Invalid ticket');
+    const t2 = auth.issueWsTicket(uid, '/ws/stats');
+    expect(() => auth.consumeWsTicket(t2, '/ws/logs')).toThrow('Invalid ticket');
+    expect(() => auth.consumeWsTicket(t2, '/ws/stats')).toThrow('Invalid ticket'); // burned by the mismatch
+  });
+
+  test('tickets expire after 30 seconds', () => {
+    const t = auth.issueWsTicket(uid, '/ws/logs');
+    const now = Date.now();
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(now + 31_000);
+    try { expect(() => auth.consumeWsTicket(t, '/ws/logs')).toThrow('Invalid ticket'); }
+    finally { spy.mockRestore(); }
+  });
+
+  test('a JWT is not accepted as a ticket', () => {
+    expect(() => auth.consumeWsTicket(auth.issueAccessToken({ id: uid, username: 'wsuser', role: 'user' }), '/ws/stats')).toThrow();
+  });
+});

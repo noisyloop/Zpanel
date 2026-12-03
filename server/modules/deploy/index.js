@@ -201,8 +201,9 @@ async function runDeploy(hook, payload, context = {}) {
     if (hook.pm2_name) {
       assertPm2Owned(owner, hook.pm2_name);
       log(`[deploy] pm2 restart ${hook.pm2_name}`);
-      await shell.run('pm2', ['restart', hook.pm2_name], context);
-      await shell.run('pm2', ['save'], context);
+      const pctx = require('../processes').contextForName(hook.pm2_name, context);
+      await shell.run('pm2', ['restart', hook.pm2_name], pctx);
+      await shell.run('pm2', ['save'], pctx);
     }
 
     // Get HEAD commit after pull

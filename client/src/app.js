@@ -2,7 +2,11 @@
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
-let accessToken  = localStorage.getItem('zpanel_token') || null;
+// The access token lives in memory only — never in localStorage, where any
+// injected script could read it. A page reload restores the session from the
+// httpOnly refresh cookie (see boot()).
+let accessToken  = null;
+try { localStorage.removeItem('zpanel_token'); } catch { /* storage unavailable */ } // clear legacy copies
 let currentUser  = null;   // { id, username, role }
 let wsConn       = null;
 let cpuHistory   = new Array(30).fill(0);
@@ -24,11 +28,13 @@ function esc(s) {
   }[c]));
 }
 
-// Encode a value as a JS string literal for use inside an inline handler
-// attribute, e.g. onclick="fn(${jsArg(name)})". JSON.stringify makes it a safe
-// JS literal; esc() makes it safe inside the double-quoted HTML attribute.
-function jsArg(s) {
-  return esc(JSON.stringify(s === null || s === undefined ? '' : String(s)));
+// Buttons in innerHTML templates can't use inline onclick= (the CSP blocks
+// inline handlers, correctly). Instead: act('fnName', ...args) renders
+//   data-action="fnName" data-args="[...json...]"
+// and one delegated listener (bottom of file) calls the allow-listed function.
+// Arguments are data (JSON), never code.
+function act(name, ...args) {
+  return `data-action="${esc(name)}" data-args="${esc(JSON.stringify(args))}"`;
 }
 
 async function api(method, path, body, isFormData = false) {
@@ -53,17 +59,49 @@ async function api(method, path, body, isFormData = false) {
   return res;
 }
 
-async function tryRefresh() {
-  try {
-    const res = await fetch('/api/auth/refresh', { method: 'POST' });
-    if (!res.ok) return false;
-    const data = await res.json();
-    accessToken = data.accessToken;
-    localStorage.setItem('zpanel_token', accessToken);
-    return true;
-  } catch {
-    return false;
+// Refresh tokens rotate on every use, so concurrent refreshes must share one
+// request — otherwise the second would present an already-consumed token.
+let refreshInFlight = null;
+function tryRefresh() {
+  if (!refreshInFlight) {
+    refreshInFlight = (async () => {
+      try {
+        const res = await fetch('/api/auth/refresh', { method: 'POST' });
+        if (!res.ok) return false;
+        const data = await res.json();
+        accessToken = data.accessToken;
+        return true;
+      } catch {
+        return false;
+      } finally {
+        setTimeout(() => { refreshInFlight = null; }, 0);
+      }
+    })();
   }
+  return refreshInFlight;
+}
+
+// Authenticated download: plain links/navigation can't send the Bearer token.
+async function downloadFile(url, filename) {
+  const res = await api('GET', url);
+  if (!res.ok) {
+    let msg = `Download failed (${res.status})`;
+    try { msg = (await res.json()).error || msg; } catch { /* not JSON */ }
+    alert(msg);
+    return;
+  }
+  const blobUrl = URL.createObjectURL(await res.blob());
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = filename || 'download';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+}
+
+function downloadBackup(id) {
+  return downloadFile(`/api/backups/${encodeURIComponent(id)}/download`, `backup-${id}`);
 }
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
@@ -76,7 +114,6 @@ function logout() {
     }).catch(() => {});
   }
   accessToken = null;
-  localStorage.removeItem('zpanel_token');
   disconnectWs();
   show(qs('#login-screen'));
   hide(qs('#dashboard'));
@@ -86,7 +123,6 @@ let pendingMfaToken = null;
 
 function completeLogin(data) {
   accessToken = data.accessToken;
-  localStorage.setItem('zpanel_token', accessToken);
   currentUser = data.user;
   qs('#nav-username').textContent = data.user.username;
   // Reset MFA UI
@@ -207,10 +243,19 @@ function switchPanel(name) {
 
 // ── WebSocket stats ───────────────────────────────────────────────────────────
 
-function connectWs() {
-  if (wsConn) wsConn.close();
+// One-time, 30-second ticket so the access token never appears in a URL
+async function wsUrl(wsPath, extra = '') {
+  const res = await api('POST', '/api/auth/ws-ticket', { path: wsPath });
+  if (!res.ok) throw new Error('Could not obtain WebSocket ticket');
+  const { ticket } = await res.json();
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const url   = `${proto}://${location.host}/ws/stats?token=${encodeURIComponent(accessToken)}`;
+  return `${proto}://${location.host}${wsPath}?ticket=${encodeURIComponent(ticket)}${extra}`;
+}
+
+async function connectWs() {
+  if (wsConn) wsConn.close();
+  let url;
+  try { url = await wsUrl('/ws/stats'); } catch { qs('#ws-status').textContent = 'WebSocket error'; return; }
   wsConn = new WebSocket(url);
 
   wsConn.onopen    = () => { qs('#ws-status').textContent = 'Live — updating every 2s'; };
@@ -327,7 +372,7 @@ function buildRow(entry, parentPath) {
     dlBtn.className   = 'fm-action';
     dlBtn.textContent = 'Download';
     dlBtn.onclick     = () => {
-      window.location.href = `/api/files/download?path=${encodeURIComponent(fullPath)}`;
+      downloadFile(`/api/files/download?path=${encodeURIComponent(fullPath)}`, entry.name);
     };
     actions.appendChild(dlBtn);
   }
@@ -415,6 +460,51 @@ async function loadDomains() {
   allDomains = data;
   renderDomains(data);
   refreshDomainSelects(data);
+  loadDomainClaims();
+}
+
+// Pending domain ownership claims (non-admins adding a new domain)
+async function loadDomainClaims() {
+  const res = await api('GET', '/api/domains/claims');
+  if (!res.ok) return;
+  const claims = await res.json();
+  const box = qs('#domain-claims');
+  const tbody = qs('#domain-claims-tbody');
+  tbody.textContent = '';
+  if (!claims.length) { hide(box); return; }
+  show(box);
+  claims.forEach(c => {
+    const tr = document.createElement('tr');
+    [c.domain, c.txt_name, c.txt_value].forEach((v, i) => {
+      const td = document.createElement('td');
+      td.textContent = v;
+      if (i) td.style.cssText = 'font-family:monospace;font-size:12px;word-break:break-all';
+      tr.appendChild(td);
+    });
+    const actions = document.createElement('td');
+    const verifyBtn = document.createElement('button');
+    verifyBtn.className = 'action-btn';
+    verifyBtn.textContent = 'Verify';
+    verifyBtn.addEventListener('click', async () => {
+      verifyBtn.disabled = true;
+      const r = await api('POST', `/api/domains/claims/${encodeURIComponent(c.id)}/verify`);
+      const d = await r.json();
+      verifyBtn.disabled = false;
+      if (!r.ok) { qs('#domains-error').textContent = d.error; return; }
+      qs('#domains-error').textContent = d.vhostWarning ? `Verified. Note: ${d.vhostWarning}` : '';
+      loadDomains();
+    });
+    const cancelBtn = document.createElement('button');
+    cancelBtn.className = 'action-btn danger';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.addEventListener('click', async () => {
+      await api('DELETE', `/api/domains/claims/${encodeURIComponent(c.id)}`);
+      loadDomainClaims();
+    });
+    actions.append(verifyBtn, cancelBtn);
+    tr.appendChild(actions);
+    tbody.appendChild(tr);
+  });
 }
 
 function renderDomains(rows) {
@@ -430,14 +520,14 @@ function renderDomains(rows) {
                                 : '<span class="badge badge-active">Domain</span>';
     tr.innerHTML = `
       <td>${esc(d.domain)}</td>
-      <td>${esc(type)}</td>
+      <td>${type}</td>
       <td style="font-family:monospace;font-size:12px">${esc(d.doc_root)}</td>
       <td>${esc(d.created_at?.slice(0,10) ?? '—')}</td>
       <td>
-        <button class="action-btn" onclick="showSubdomainForm(${esc(d.id)},${jsArg(d.domain)})">+ Sub</button>
-        <button class="action-btn" onclick="switchToDns(${d.id})">DNS</button>
-        <button class="action-btn" onclick="switchToSsl(${d.id})">SSL</button>
-        <button class="action-btn danger" onclick="deleteDomain(${esc(d.id)},${jsArg(d.domain)})">Delete</button>
+        <button class="action-btn" ${act('showSubdomainForm', d.id, d.domain)}>+ Sub</button>
+        <button class="action-btn" ${act('switchToDns', d.id)}>DNS</button>
+        <button class="action-btn" ${act('switchToSsl', d.id)}>SSL</button>
+        <button class="action-btn danger" ${act('deleteDomain', d.id, d.domain)}>Delete</button>
       </td>`;
     tbody.appendChild(tr);
   });
@@ -475,6 +565,14 @@ qs('#domain-submit-btn').addEventListener('click', async () => {
   const res  = await api('POST', '/api/domains', { domain, docRoot });
   const data = await res.json();
   if (!res.ok) { qs('#domain-form-error').textContent = data.error; return; }
+  if (res.status === 202) {
+    hide(qs('#domain-form'));
+    qs('#domain-input').value = '';
+    qs('#domain-docroot').value = '';
+    qs('#domains-error').textContent = data.instructions;
+    loadDomainClaims();
+    return;
+  }
 
   hide(qs('#domain-form'));
   qs('#domain-input').value = '';
@@ -581,7 +679,7 @@ function renderDnsRecords(records) {
       <td>${esc(r.ttl)}</td>
       <td>${esc(r.priority ?? '—')}</td>
       <td>
-        <button class="action-btn danger" onclick="deleteDnsRecord(${r.id})">Delete</button>
+        <button class="action-btn danger" ${act('deleteDnsRecord', r.id)}>Delete</button>
       </td>`;
     tbody.appendChild(tr);
   });
@@ -664,7 +762,7 @@ function renderSslCerts(certs) {
       <td>${esc(c.expires_at?.slice(0,10) ?? '—')}</td>
       <td>${esc(daysStr)}</td>
       <td>
-        <button class="action-btn" onclick="renewCertForDomain(${jsArg(c.domain)})">Renew</button>
+        <button class="action-btn" ${act('renewCertForDomain', c.domain)}>Renew</button>
       </td>`;
     tbody.appendChild(tr);
   });
@@ -768,7 +866,7 @@ async function loadMailboxes() {
       <td>${esc(m.domain)}</td>
       <td>${esc(m.quota_mb)} MB</td>
       <td>${esc(m.created_at?.slice(0,10) ?? '—')}</td>
-      <td><button class="action-btn danger" onclick="deleteMailbox(${m.id})">Delete</button></td>`;
+      <td><button class="action-btn danger" ${act('deleteMailbox', m.id)}>Delete</button></td>`;
     tbody.appendChild(tr);
   });
 }
@@ -822,7 +920,7 @@ async function loadAliases(domainId) {
   data.forEach(a => {
     const tr = document.createElement('tr');
     tr.innerHTML = `<td>${esc(a.source)}</td><td>${esc(a.destination)}</td>
-      <td><button class="action-btn danger" onclick="deleteAlias(${a.id})">Delete</button></td>`;
+      <td><button class="action-btn danger" ${act('deleteAlias', a.id)}>Delete</button></td>`;
     tbody.appendChild(tr);
   });
 }
@@ -915,8 +1013,8 @@ function renderDatabases(rows) {
       <td>${esc(d.db_name)}</td><td>${esc(d.db_user)}</td><td>${esc(d.db_host)}</td>
       <td>${esc(d.created_at?.slice(0,10) ?? '—')}</td>
       <td>
-        <button class="action-btn" onclick="openQueryPanel(${esc(d.id)},${jsArg(d.db_name)})">Query</button>
-        <button class="action-btn danger" onclick="dropDatabase(${esc(d.id)},${jsArg(d.db_name)})">Drop</button>
+        <button class="action-btn" ${act('openQueryPanel', d.id, d.db_name)}>Query</button>
+        <button class="action-btn danger" ${act('dropDatabase', d.id, d.db_name)}>Drop</button>
       </td>`;
     tbody.appendChild(tr);
   });
@@ -1000,7 +1098,7 @@ async function loadFtpPanel() {
       <td>${esc(a.ftp_user)}</td>
       <td style="font-family:monospace;font-size:12px">${esc(a.chroot_dir)}</td>
       <td>${esc(a.created_at?.slice(0,10) ?? '—')}</td>
-      <td><button class="action-btn danger" onclick="deleteFtp(${esc(a.id)},${jsArg(a.ftp_user)})">Delete</button></td>`;
+      <td><button class="action-btn danger" ${act('deleteFtp', a.id, a.ftp_user)}>Delete</button></td>`;
     tbody.appendChild(tr);
   });
 }
@@ -1059,7 +1157,7 @@ async function loadCronPanel() {
       <td style="font-family:monospace">${esc(j.expression)}</td>
       <td style="font-family:monospace;font-size:12px">${esc(j.command)}</td>
       <td>${esc(j.system_user)}</td>
-      <td><button class="action-btn danger" onclick="deleteCronJob(${j.id})">Delete</button></td>`;
+      <td><button class="action-btn danger" ${act('deleteCronJob', j.id)}>Delete</button></td>`;
     tbody.appendChild(tr);
   });
 }
@@ -1150,7 +1248,7 @@ async function loadInstalledApps() {
       <td>${esc(a.db_name || '—')}</td>
       <td>${esc(a.pm2_name || '—')}</td>
       <td><span class="badge ${esc(statusClass)}">${esc(a.status)}</span></td>
-      <td><button class="action-btn danger" onclick="uninstallApp(${esc(a.id)},${jsArg(a.app_type)})">Uninstall</button></td>`;
+      <td><button class="action-btn danger" ${act('uninstallApp', a.id, a.app_type)}>Uninstall</button></td>`;
     tbody.appendChild(tr);
   });
 }
@@ -1276,10 +1374,10 @@ function renderProcesses(procs) {
       <td>${esc(p.memMb)} MB</td>
       <td>${esc(p.restarts)}</td>
       <td>
-        <button class="action-btn" onclick="procAction('restart',${jsArg(p.name)})">Restart</button>
-        <button class="action-btn" onclick="procAction('stop',${jsArg(p.name)})">Stop</button>
-        <button class="action-btn" onclick="openProcLogs(${jsArg(p.name)})">Logs</button>
-        <button class="action-btn danger" onclick="procAction('delete',${jsArg(p.name)})">Delete</button>
+        <button class="action-btn" ${act('procAction', 'restart', p.name)}>Restart</button>
+        <button class="action-btn" ${act('procAction', 'stop', p.name)}>Stop</button>
+        <button class="action-btn" ${act('openProcLogs', p.name)}>Logs</button>
+        <button class="action-btn danger" ${act('procAction', 'delete', p.name)}>Delete</button>
       </td>`;
     tbody.appendChild(tr);
   });
@@ -1292,14 +1390,16 @@ async function procAction(action, name) {
   await refreshProcessList();
 }
 
-function openProcLogs(name) {
+async function openProcLogs(name) {
   qs('#proc-log-name').textContent = name;
   qs('#proc-log-output').textContent = '';
   show(qs('#proc-log-panel'));
 
   if (logWs) { try { logWs.close(); } catch { /* ignore */ } }
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  logWs = new WebSocket(`${proto}://${location.host}/ws/logs?token=${encodeURIComponent(accessToken)}&name=${encodeURIComponent(name)}`);
+  let url;
+  try { url = await wsUrl('/ws/logs', `&name=${encodeURIComponent(name)}`); }
+  catch (err) { qs('#proc-log-output').textContent = err.message; return; }
+  logWs = new WebSocket(url);
   logWs.onmessage = e => {
     try {
       const d = JSON.parse(e.data);
@@ -1351,8 +1451,8 @@ function renderDeployHooks(hooks) {
       <td style="font-family:monospace;font-size:12px">${esc(h.build_cmd || '—')}</td>
       <td>${esc(h.pm2_name || '—')}</td>
       <td>
-        <button class="action-btn" onclick="showDeployHistory(${esc(h.id)},${jsArg(h.name)})">History</button>
-        <button class="action-btn danger" onclick="deleteDeployHook(${h.id})">Delete</button>
+        <button class="action-btn" ${act('showDeployHistory', h.id, h.name)}>History</button>
+        <button class="action-btn danger" ${act('deleteDeployHook', h.id)}>Delete</button>
       </td>`;
     tbody.appendChild(tr);
   });
@@ -1472,7 +1572,7 @@ async function loadApiKeys() {
       <td>${esc(k.name)}</td>
       <td style="font-family:monospace">${esc(k.prefix)}…</td>
       <td>${esc(k.last_used?.slice(0, 16) || 'Never')}</td>
-      <td><button class="action-btn danger" onclick="revokeApiKey(${k.id})">Revoke</button></td>`;
+      <td><button class="action-btn danger" ${act('revokeApiKey', k.id)}>Revoke</button></td>`;
     tbody.appendChild(tr);
   });
 }
@@ -1535,8 +1635,8 @@ async function loadUsersPanel() {
       <td>${esc(u.created_at?.slice(0, 10)) || '—'}</td>
       <td>${esc(u.last_login?.slice(0, 16)) || 'Never'}</td>
       <td>
-        <button class="action-btn" onclick="openUserReset(${u.id|0}, this.dataset.name)" data-name="${safeUsername}">Reset PW</button>
-        ${!isSelf ? `<button class="action-btn danger" onclick="deleteUser(${u.id|0})">Delete</button>` : ''}
+        <button class="action-btn" ${act('openUserReset', u.id|0, u.username)}>Reset PW</button>
+        ${!isSelf ? `<button class="action-btn danger" ${act('deleteUser', u.id|0)}>Delete</button>` : ''}
       </td>`;
     tbody.appendChild(tr);
   });
@@ -1593,10 +1693,16 @@ qs('#user-reset-submit-btn').addEventListener('click', async () => {
 });
 
 async function deleteUser(id) {
-  if (!confirm('Delete this user and all their data?')) return;
-  const res = await api('DELETE', `/api/users/${id}`);
-  if (res.ok) loadUsersPanel();
-  else { const d = await res.json(); qs('#users-error').textContent = d.error; }
+  if (!confirm('Delete this user? Their sites, FTP, mail, cron jobs, apps and logins are revoked immediately.')) return;
+  const purge = confirm('Also permanently DELETE their data (web files, mailboxes, databases, backups, home directory)?\n\nOK = delete data, Cancel = keep data on disk.');
+  const res = await api('DELETE', `/api/users/${id}${purge ? '?purge=true' : ''}`);
+  const d = await res.json();
+  if (!res.ok) { qs('#users-error').textContent = d.error; return; }
+  const failed = (d.report || []).filter(r => !r.ok);
+  qs('#users-error').textContent = failed.length
+    ? `User deleted, but ${failed.length} cleanup step(s) failed: ` + failed.map(f => `${f.step} (${f.error})`).join('; ')
+    : '';
+  loadUsersPanel();
 }
 
 // ── Audit Log panel (admin) ────────────────────────────────────────────────────
@@ -1827,9 +1933,9 @@ async function fetchBackupList() {
       <td><span class="badge ${statusClass}">${esc(b.status)}</span></td>
       <td>${esc(b.created_at?.slice(0, 16)) || '—'}</td>
       <td>
-        ${b.status === 'ok' ? `<a class="action-btn" href="/api/backups/${id}/download" target="_blank">Download</a>` : ''}
-        ${b.status === 'ok' && b.type === 'files' ? `<button class="action-btn" onclick="restoreBackup(${id})">Restore</button>` : ''}
-        <button class="action-btn danger" onclick="deleteBackup(${id})">Delete</button>
+        ${b.status === 'ok' ? `<button class="action-btn" ${act('downloadBackup', id)}>Download</button>` : ''}
+        ${b.status === 'ok' && b.type === 'files' ? `<button class="action-btn" ${act('restoreBackup', id)}>Restore</button>` : ''}
+        <button class="action-btn danger" ${act('deleteBackup', id)}>Delete</button>
       </td>`;
     tbody.appendChild(tr);
   });
@@ -1931,21 +2037,37 @@ qs('#notif-test-btn').addEventListener('click', async () => {
 // ── Boot ──────────────────────────────────────────────────────────────────────
 
 (async function boot() {
-  if (!accessToken) return;
+  // Restore the session from the httpOnly refresh cookie, if any.
   try {
+    if (!(await tryRefresh())) return;
     const res = await fetch('/api/auth/me', {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
-    if (!res.ok) {
-      const refreshed = await tryRefresh();
-      if (!refreshed) { accessToken = null; localStorage.removeItem('zpanel_token'); return; }
-    }
+    if (!res.ok) { accessToken = null; return; }
     const me = await res.json();
     currentUser = me;
     qs('#nav-username').textContent = me.username;
     enterDashboard();
   } catch {
     accessToken = null;
-    localStorage.removeItem('zpanel_token');
   }
 })();
+
+// ── Delegated button actions (CSP-safe replacement for inline onclick) ────────
+
+const ACTIONS = {
+  showSubdomainForm, switchToDns, switchToSsl, deleteDomain, deleteDnsRecord,
+  renewCertForDomain, deleteMailbox, deleteAlias, openQueryPanel, dropDatabase,
+  deleteFtp, deleteCronJob, uninstallApp, procAction, openProcLogs,
+  showDeployHistory, deleteDeployHook, revokeApiKey, openUserReset, deleteUser,
+  restoreBackup, deleteBackup, downloadBackup,
+};
+
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-action]');
+  if (!el || !Object.prototype.hasOwnProperty.call(ACTIONS, el.dataset.action)) return;
+  let args = [];
+  try { args = JSON.parse(el.dataset.args || '[]'); } catch { return; }
+  e.preventDefault();
+  ACTIONS[el.dataset.action](...(Array.isArray(args) ? args : []));
+});

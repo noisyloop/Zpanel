@@ -2,76 +2,102 @@ const { spawn } = require('child_process');
 const { appendFileSync, mkdirSync } = require('fs');
 const path = require('path');
 
-// Whitelist: command -> allowed argument patterns
-// Each entry is [executablePath, allowedArgPatterns[]]
-// allowedArgPatterns are exact strings or RegExp. Unlisted commands are rejected.
+// ── Command whitelist ────────────────────────────────────────────────────────
+//
+// Each command lists the exact argument TEMPLATES (call shapes) it may be run
+// with. A call must match one template position by position, with the same
+// length. A template entry is a literal string or a token (RegExp/function).
+//
+// The previous design accepted any argument that matched ANY pattern of the
+// command, in any order and any number — e.g. `chmod 4777 /bin/bash` or
+// `crontab /tmp/evil` were valid because each word individually was. Only
+// shapes the panel actually uses are listed here; anything else is refused.
+
+// Absolute path: safe charset, no dot-dot segments, never looks like a flag.
+const ABS = arg => /^\/[a-zA-Z0-9/_.@+-]*$/.test(arg) && !arg.split('/').includes('..');
+const NAME     = /^[a-zA-Z0-9_@+][a-zA-Z0-9_.@+-]{0,254}$/;  // single path component
+const SYSUSER  = /^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,31}$/;
+const OWNER    = /^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,31}:[a-zA-Z0-9_][a-zA-Z0-9_-]{0,31}$/;
+const PM2NAME  = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/;
+const DIGITS   = /^\d{1,12}$/;
+const DOMAIN   = /^(\*\.)?([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
+const GIT_REF  = arg => /^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,99}$/.test(arg) && !arg.includes('..');
+const HTTPS_URL = /^https:\/\/[a-zA-Z0-9.-]+\/[a-zA-Z0-9._/%-]*$/;
+const SELECTOR = /^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,62}$/;
+
 const COMMAND_WHITELIST = {
-  df:         { bin: 'df',         argPatterns: [/^-[hk]?$/, /^\/$/, /^\/[a-z0-9/_-]+$/i] },
-  free:       { bin: 'free',       argPatterns: [/^-[mb]$/] },
-  uptime:     { bin: 'uptime',     argPatterns: [] },
-  hostname:   { bin: 'hostname',   argPatterns: [] },
-  uname:      { bin: 'uname',      argPatterns: [/^-[a-z]$/] },
-  id:         { bin: 'id',         argPatterns: [] },
+  // System stats (read-only)
+  df:       { bin: 'df',       templates: [[], ['-h'], ['-k'], ['-h', ABS], ['-k', ABS]] },
+  free:     { bin: 'free',     templates: [[], ['-m'], ['-b']] },
+  uptime:   { bin: 'uptime',   templates: [[]] },
+  hostname: { bin: 'hostname', templates: [[]] },
+  uname:    { bin: 'uname',    templates: [[], ['-a'], ['-r'], ['-m'], ['-s']] },
 
-  // Phase 2 — Nginx / DNS / SSL
-  nginx:       { bin: 'nginx',      argPatterns: ['-t', '-s', 'reload', 'stop', 'quit'] },
-  systemctl:   { bin: 'systemctl',  argPatterns: ['reload', 'restart', 'status', 'nginx', 'bind9', 'named'] },
-  certbot:     { bin: 'certbot',    argPatterns: ['--nginx', 'renew', '--non-interactive', '--agree-tos',
-                                                   /^-d$/, /^[a-zA-Z0-9*._-]+\.[a-zA-Z]{2,}$/,
-                                                   /^--email=[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$/,
-                                                   '--expand', '--redirect', '--dry-run'] },
-  'named-checkzone': { bin: 'named-checkzone', argPatterns: [/^[a-zA-Z0-9._-]+\.$/, /^\/[a-zA-Z0-9/_.-]+$/] },
+  // Nginx / SSL
+  nginx:     { bin: 'nginx',     templates: [['-t'], ['-s', 'reload']] },
+  systemctl: { bin: 'systemctl', templates: [['reload', 'nginx'], ['restart', 'nginx'], ['status', 'nginx'],
+                                             ['reload', 'bind9'], ['reload', 'named']] },
+  certbot:   { bin: 'certbot',   templates: [
+    ['--nginx', '-d', DOMAIN, '--non-interactive', '--agree-tos',
+      /^--email=[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/, '--redirect'],
+    ['renew', '--non-interactive'],
+  ] },
 
-  // Phase 3 — Email / Databases / FTP / Cron
-  postfix:    { bin: 'postfix',     argPatterns: ['reload', 'start', 'stop', 'status', 'flush', 'check'] },
-  postmap:    { bin: 'postmap',     argPatterns: [/^hash:\/etc\/postfix\/[a-zA-Z0-9_/-]+$/] },
-  newaliases: { bin: 'newaliases',  argPatterns: [] },
-  doveadm:    { bin: 'doveadm',     argPatterns: ['reload', 'stop',
-                                                   /^user$/i, /^quota$/i, /^get$/i, /^set$/i,
-                                                   /^-u$/, /^[a-zA-Z0-9._@+-]+$/, 'recalc'] },
-  'opendkim-genkey': { bin: 'opendkim-genkey',
-                       argPatterns: [/^-s$/, /^[a-zA-Z0-9_-]+$/, /^-d$/, /^[a-zA-Z0-9._-]+$/, '-r', '-b', '2048'] },
-  vsftpd:     { bin: 'vsftpd',      argPatterns: [/^\/etc\/vsftpd\/[a-zA-Z0-9_.-]+\.conf$/] },
-  crontab:    { bin: 'crontab',     argPatterns: ['-l', '-r', /^-u$/, /^[a-zA-Z0-9_-]+$/, /^\/tmp\/[a-zA-Z0-9_./-]+$/] },
+  // Email
+  postmap:  { bin: 'postmap',  templates: [[arg => /^hash:\//.test(arg) && ABS(arg.slice(5))]] },
+  doveadm:  { bin: 'doveadm',  templates: [['reload']] },
+  'opendkim-genkey': { bin: 'opendkim-genkey', templates: [['-s', SELECTOR, '-d', DOMAIN, '-r', '-b', '2048']] },
 
-  // Phase 4 — App installer / PM2 / isolation / git deploy
-  wget:        { bin: 'wget',       argPatterns: ['-q', '-O', /^\/[a-zA-Z0-9/_.-]+$/, /^https?:\/\/[a-zA-Z0-9._/%-]+$/] },
-  tar:         { bin: 'tar',        argPatterns: [
-                   /^-?[xzcf]+$/, /^--strip-components=\d+$/, /^-C$/,
-                   /^\/[a-zA-Z0-9/_.-]+$/,
-                   '--no-same-owner', '--no-overwrite-dir' ] },
-  unzip:       { bin: 'unzip',      argPatterns: ['-q', '-o', /^\/[a-zA-Z0-9/_.-]+$/, /^-d$/] },
-  chmod:       { bin: 'chmod',      argPatterns: ['-R', /^[0-7]{3,4}$/, /^\/[a-zA-Z0-9/_.-]+$/] },
-  chown:       { bin: 'chown',      argPatterns: ['-R', /^[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+$/, /^\/[a-zA-Z0-9/_.-]+$/] },
-  useradd:     { bin: 'useradd',    argPatterns: ['-m', '-s', '-d', '-g', '/bin/bash', '/usr/sbin/nologin',
-                                                  /^[a-zA-Z0-9_-]{1,32}$/, /^\/[a-zA-Z0-9/_.-]+$/] },
-  userdel:     { bin: 'userdel',    argPatterns: ['-r', /^[a-zA-Z0-9_-]{1,32}$/] },
-  setquota:    { bin: 'setquota',   argPatterns: ['-u', /^[a-zA-Z0-9_-]+$/, /^\d+$/, /^\/$/] },
-  repquota:    { bin: 'repquota',   argPatterns: ['-u', '-a', /^\/$/] },
-  npm:         { bin: 'npm',        argPatterns: ['install', '--prefix', /^\/[a-zA-Z0-9/_.-]+$/, '--production', '--omit=dev'] },
-  composer:    { bin: 'composer',   argPatterns: ['install', '--no-dev', '--optimize-autoloader',
-                                                  '--working-dir', /^\/[a-zA-Z0-9/_.-]+$/] },
-  pm2:         { bin: 'pm2',        argPatterns: ['start', 'stop', 'restart', 'delete', 'save', 'startup',
-                                                  'list', 'jlist', 'logs', '--lines',
-                                                  /^\d+$/, /^[a-zA-Z0-9_.-]+$/, '--no-daemon',
-                                                  '--name', /^[a-zA-Z0-9_.-]{1,64}$/,
-                                                  '--cwd', /^\/[a-zA-Z0-9/_.-]+$/] },
-  git:         { bin: 'git',        argPatterns: ['-C', 'pull', 'fetch', 'checkout', 'rev-parse', 'log',
-                                                  '--oneline', '-1', 'HEAD', 'origin',
-                                                  /^\/[a-zA-Z0-9/_.-]+$/, /^[a-zA-Z0-9_./\-]+$/] },
+  // Isolation
+  useradd:  { bin: 'useradd',  templates: [['-m', '-d', ABS, '-s', '/usr/sbin/nologin', SYSUSER]] },
+  userdel:  { bin: 'userdel',  templates: [[SYSUSER], ['-r', SYSUSER]] },
+  setquota: { bin: 'setquota', templates: [['-u', SYSUSER, DIGITS, DIGITS, '0', '0', ABS]] },
+  repquota: { bin: 'repquota', templates: [['-u', ABS]] },
+  chown:    { bin: 'chown',    templates: [['-R', OWNER, ABS]] },
+  chmod:    { bin: 'chmod',    templates: [['-R', '755', ABS]] },
 
-  // Phase 6 — Backups
-  mysqldump:   { bin: 'mysqldump',  argPatterns: [
-                   /^--host=[a-zA-Z0-9._-]+$/, /^--port=\d+$/,
-                   /^--user=[a-zA-Z0-9_-]+$/,
-                   '--no-tablespaces', '--single-transaction', '--quick', '--routines',
-                   '--result-file', /^\/[a-zA-Z0-9/_.-]+$/, /^[a-zA-Z0-9_]{1,64}$/ ] },
-  mysql:       { bin: 'mysql',      argPatterns: [
-                   /^--host=[a-zA-Z0-9._-]+$/, /^--port=\d+$/,
-                   /^--user=[a-zA-Z0-9_-]+$/,
-                   /^--database=[a-zA-Z0-9_]{1,64}$/, '-e',
-                   /^[a-zA-Z0-9 _*()',";=<>!.-]+$/ ] },
+  // App installer / deploy
+  wget:     { bin: 'wget',     templates: [['-q', '-O', ABS, HTTPS_URL]] },
+  tar:      { bin: 'tar',      templates: [
+    ['-czf', ABS, '-C', ABS, NAME],                                  // backup
+    ['-xzf', ABS, '--strip-components=1', '-C', ABS],                // installer
+    ['-xzf', ABS, '-C', ABS, '--no-same-owner', '--no-overwrite-dir'], // restore
+  ] },
+  unzip:    { bin: 'unzip',    templates: [['-q', '-o', ABS, '-d', ABS]] },
+  npm:      { bin: 'npm',      templates: [
+    ['install', '--prefix', ABS, '--omit=dev'],
+    ['install', '--prefix', ABS, 'ghost-cli', '--production'],
+  ] },
+  composer: { bin: 'composer', templates: [['install', '--no-dev', '--optimize-autoloader', '--working-dir', ABS]] },
+  pm2:      { bin: 'pm2',      templates: [
+    ['jlist'], ['save'], ['kill'],
+    ['start', PM2NAME], ['stop', PM2NAME], ['restart', PM2NAME], ['delete', PM2NAME],
+    ['logs', PM2NAME, '--lines', /^\d{1,5}$/],
+    ['start', ABS, '--name', PM2NAME, '--cwd', ABS],
+  ] },
+  git:      { bin: 'git',      templates: [
+    ['-C', ABS, 'pull', 'origin', GIT_REF],
+    ['-C', ABS, 'rev-parse', 'HEAD'],
+  ] },
+
+  // Backups
+  mysqldump: { bin: 'mysqldump', templates: [[
+    /^--host=[a-zA-Z0-9._-]+$/, /^--port=\d{1,5}$/, /^--user=[a-zA-Z0-9_-]+$/,
+    '--no-tablespaces', '--single-transaction', '--quick', '--routines',
+    '--result-file', ABS, /^[a-zA-Z0-9_]{1,64}$/,
+  ]] },
 };
+
+function tokenMatches(token, arg) {
+  if (typeof token === 'string')   return token === arg;
+  if (token instanceof RegExp)     return token.test(arg);
+  if (typeof token === 'function') return token(arg) === true;
+  return false;
+}
+
+function templateMatches(template, args) {
+  return template.length === args.length && template.every((t, i) => tokenMatches(t, args[i]));
+}
 
 const LOG_DIR = path.join(__dirname, '../logs');
 mkdirSync(LOG_DIR, { recursive: true });
@@ -83,14 +109,15 @@ function auditLog(entry) {
 }
 
 function validateArgs(command, args) {
+  if (!Object.prototype.hasOwnProperty.call(COMMAND_WHITELIST, command)) {
+    throw new Error(`Command not whitelisted: ${command}`);
+  }
   const entry = COMMAND_WHITELIST[command];
-  if (!entry) throw new Error(`Command not whitelisted: ${command}`);
-
-  for (const arg of args) {
-    const ok = entry.argPatterns.some(p =>
-      p instanceof RegExp ? p.test(arg) : p === arg
-    );
-    if (!ok) throw new Error(`Argument not allowed for ${command}: ${arg}`);
+  if (!Array.isArray(args) || !args.every(a => typeof a === 'string' && !a.includes('\0'))) {
+    throw new Error(`Argument not allowed for ${command}: arguments must be strings`);
+  }
+  if (!entry.templates.some(t => templateMatches(t, args))) {
+    throw new Error(`Argument not allowed for ${command}: ${JSON.stringify(args)} matches no permitted form`);
   }
   return entry.bin;
 }
@@ -157,4 +184,4 @@ function runStreaming(command, args = [], context = {}) {
   return spawn(bin, args, opts);
 }
 
-module.exports = { run, runStreaming, COMMAND_WHITELIST };
+module.exports = { run, runStreaming, validateArgs, COMMAND_WHITELIST };

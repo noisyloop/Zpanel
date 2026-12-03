@@ -5,7 +5,7 @@ const path       = require('path');
 const helmet     = require('helmet');
 const cookieParser = require('cookie-parser');
 const WebSocket  = require('ws');
-const { userFromAccessToken } = require('./auth');
+const { consumeWsTicket } = require('./auth');
 const { getSnapshot }       = require('./modules/stats');
 
 // ── Express setup ─────────────────────────────────────────────────────────────
@@ -94,15 +94,23 @@ process.on('unhandledRejection', err => {
 // ── HTTP + WebSocket server ───────────────────────────────────────────────────
 
 const server  = http.createServer(app);
-const wss     = new WebSocket.Server({ server, path: '/ws/stats' });
-const wssLogs = new WebSocket.Server({ server, path: '/ws/logs' });
+// Two path-bound WebSocket.Servers on one HTTP server abort each other's
+// handshakes (the non-matching one answers 400), so route upgrades by hand.
+const wss     = new WebSocket.Server({ noServer: true });
+const wssLogs = new WebSocket.Server({ noServer: true });
+server.on('upgrade', (req, socket, head) => {
+  let pathname;
+  try { pathname = new URL(req.url, 'http://localhost').pathname; } catch { pathname = ''; }
+  const target = pathname === '/ws/stats' ? wss : pathname === '/ws/logs' ? wssLogs : null;
+  if (!target) { socket.destroy(); return; }
+  target.handleUpgrade(req, socket, head, ws => target.emit('connection', ws, req));
+});
 
 wss.on('connection', (ws, req) => {
-  // Expect token as query param: /ws/stats?token=<jwt>
+  // Expect a one-time ticket from POST /api/auth/ws-ticket: /ws/stats?ticket=<t>
   const url    = new URL(req.url, 'http://localhost');
-  const token  = url.searchParams.get('token');
   try {
-    userFromAccessToken(token);
+    consumeWsTicket(url.searchParams.get('ticket'), '/ws/stats');
   } catch {
     ws.close(4001, 'Unauthorized');
     return;
@@ -120,16 +128,15 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => clearInterval(interval));
 });
 
-// ── PM2 log streaming WebSocket: /ws/logs?token=<jwt>&name=<pm2name> ─────────
+// ── PM2 log streaming WebSocket: /ws/logs?ticket=<t>&name=<pm2name> ──────────
 const pm2Procs = require('./modules/processes');
 
 wssLogs.on('connection', (ws, req) => {
   const url  = new URL(req.url, 'http://localhost');
-  const token = url.searchParams.get('token');
   const name  = url.searchParams.get('name');
 
   let user;
-  try { user = userFromAccessToken(token); } catch {
+  try { user = consumeWsTicket(url.searchParams.get('ticket'), '/ws/logs'); } catch {
     ws.close(4001, 'Unauthorized'); return;
   }
   if (!name) { ws.close(4002, 'name required'); return; }
@@ -138,7 +145,7 @@ wssLogs.on('connection', (ws, req) => {
 
   let proc;
   try {
-    proc = pm2Procs.tailLogs(name, 50);
+    proc = pm2Procs.tailLogs(name, 50, pm2Procs.contextForName(name, { user: user.username }));
   } catch (err) {
     ws.send(JSON.stringify({ error: err.message }));
     ws.close(); return;

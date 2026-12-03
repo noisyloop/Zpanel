@@ -57,13 +57,21 @@ router.post('/', requireAdmin, (req, res) => {
   }
 });
 
-// DELETE /api/users/:id — admin: delete a user (cannot delete self)
-router.delete('/:id', requireAdmin, (req, res) => {
+// DELETE /api/users/:id[?purge=true] — admin: delete a user (cannot delete self).
+// Always revokes everything the user was granted on the host (vhosts, DNS,
+// FTP, cron, PM2, mail routing, MySQL logins, Linux login); ?purge=true also
+// deletes their data. Returns a per-step report.
+router.delete('/:id', requireAdmin, async (req, res) => {
   const id = parseInt(req.params.id, 10);
+  const purge = req.query.purge === 'true';
   try {
+    if (id === req.user.sub) throw new Error('Cannot delete your own account');
+    const { deprovisionUser } = require('./deprovision');
+    const report = await deprovisionUser(id, { purge, context: { user: req.user.username, ip: req.ip } });
     const user = users.deleteUser(id, req.user.sub);
-    audit(req, 'user_deleted', user.username, null, 'ok');
-    res.json({ ok: true });
+    const failed = report.filter(r => !r.ok).length;
+    audit(req, 'user_deleted', user.username, { purge, failedSteps: failed }, failed ? 'partial' : 'ok');
+    res.json({ ok: true, purge, report });
   } catch (err) {
     const status = err.message === 'Cannot delete your own account' ? 400
                  : err.message === 'User not found' ? 404 : 500;

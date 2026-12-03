@@ -62,6 +62,60 @@ function tailLogs(nameOrId, lines = 50, context = {}) {
   return shell.runStreaming('pm2', ['logs', safeName(nameOrId), '--lines', String(lines)], context);
 }
 
+// ── Per-tenant PM2 daemons ────────────────────────────────────────────────────
+// Each tenant's processes live in a PM2 daemon running as that tenant's Linux
+// user (PM2_HOME = ~/.pm2 of that user, selected via HOME by shell runAs), so
+// a tenant app — and anything it is compromised into running — has only the
+// tenant's privileges. Processes owned by a panel user without a provisioned
+// system user (legacy rows, or admins) stay in root's daemon.
+
+function ownerOfName(name) {
+  const db = require('../../db');
+  return db.prepare(
+    "SELECT user_id FROM installed_apps WHERE pm2_name = ? AND status != 'removed' ORDER BY id DESC"
+  ).get(String(name));
+}
+
+/** Shell context that targets the daemon holding process `name`. */
+function contextForName(name, base = {}) {
+  const owner = ownerOfName(name);
+  if (!owner) return base;
+  return contextForUser(owner.user_id, base);
+}
+
+/** Shell context for a panel user's own daemon (root daemon if none). */
+function contextForUser(userId, base = {}) {
+  const runAs = require('../isolation').runAsFor(userId);
+  return runAs ? { ...base, runAs } : base;
+}
+
+/**
+ * Processes visible to `user`: admins see every daemon (root + each tenant);
+ * others see their own daemon plus any legacy processes of theirs in root's.
+ */
+async function listFor(user, base = {}) {
+  const db = require('../../db');
+  const out = [];
+  const seen = new Set();
+  const add = (procs, owner) => procs.forEach(p => {
+    const key = `${owner}:${p.name}`;
+    if (!seen.has(key)) { seen.add(key); out.push({ ...p, owner }); }
+  });
+
+  if (user.role === 'admin') {
+    add(await list(base), 'root');
+    for (const su of db.prepare('SELECT user_id, system_user FROM system_users').all()) {
+      try { add(await list(contextForUser(su.user_id, base)), su.system_user); } catch { /* user gone */ }
+    }
+    return out;
+  }
+  const ctx = contextForUser(user.sub, base);
+  if (ctx.runAs) add(await list(ctx), ctx.runAs.systemUser);
+  const owned = ownedNames(user.sub);
+  add((await list(base)).filter(p => owned.has(p.name)), 'root');
+  return out;
+}
+
 // ── Ownership ─────────────────────────────────────────────────────────────────
 // PM2 runs one shared daemon, so ownership is tracked in the panel DB: a
 // process belongs to the user whose installed app registered its name.
@@ -80,4 +134,7 @@ function canControl(user, name) {
   return ownedNames(user.sub).has(String(name));
 }
 
-module.exports = { list, start, stop, restart, remove, save, tailLogs, safeName, ownedNames, canControl };
+module.exports = {
+  list, listFor, start, stop, restart, remove, save, tailLogs, safeName,
+  ownedNames, canControl, contextForName, contextForUser,
+};
